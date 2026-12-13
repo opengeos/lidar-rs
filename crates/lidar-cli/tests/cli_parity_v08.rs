@@ -332,6 +332,7 @@ fn mcp_populates_structured_content_and_honors_tool_timeout() {
     assert_eq!(sc["size"], serde_json::json!([400, 400]));
 
     // Invalid --tool-timeout-secs (<= 0 or overflowing) must be rejected cleanly without panicking.
+    // Deterministic subprocess kill on timeout is covered by `mcp::tests::tool_timeout_kills_slow_child_deterministically`.
     for bad in ["0", "1e300"] {
         let bad_mcp = Command::new(lidar_bin())
             .args(["mcp", "--tool-timeout-secs", bad])
@@ -342,70 +343,4 @@ fn mcp_populates_structured_content_and_honors_tool_timeout() {
             "expected mcp --tool-timeout-secs {bad} to fail cleanly"
         );
     }
-
-    // A tiny --tool-timeout-secs must terminate an in-flight tool subprocess and return isError=true.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut timed_child = Command::new(lidar_bin())
-        .args(["mcp", "--tool-timeout-secs", "0.001"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut t_stdin = timed_child.stdin.take().unwrap();
-    let t_stdout = timed_child.stdout.take().unwrap();
-    let mut t_reader = BufReader::new(t_stdout);
-    writeln!(
-        t_stdin,
-        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#
-    )
-    .unwrap();
-    let slow_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "pipeline",
-            "arguments": {
-                "args": [
-                    dem.to_str().unwrap(),
-                    tmp.path().join("timed_out").to_str().unwrap(),
-                    "--min-size", "500",
-                    "--routing", "fsm",
-                    "--json"
-                ]
-            }
-        }
-    });
-    writeln!(t_stdin, "{slow_req}").unwrap();
-    t_stdin.flush().unwrap();
-
-    let mut timeout_reply: Option<Value> = None;
-    let mut t_line = String::new();
-    while t_reader.read_line(&mut t_line).unwrap() > 0 {
-        let trimmed = t_line.trim();
-        if !trimmed.is_empty() {
-            let v: Value = serde_json::from_str(trimmed).unwrap();
-            if v["id"] == 2 {
-                timeout_reply = Some(v);
-                break;
-            }
-        }
-        t_line.clear();
-    }
-    drop(t_stdin);
-    let t_status = timed_child.wait().unwrap();
-    assert!(
-        t_status.success(),
-        "mcp server exited abnormally after tool timeout: {t_status}"
-    );
-    let timeout_reply = timeout_reply.expect("missing tools/call reply for timed-out id=2");
-    assert_eq!(timeout_reply["result"]["isError"], Value::Bool(true));
-    let err_text = timeout_reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        err_text.contains("timed out"),
-        "expected timeout diagnostic, got: {timeout_reply}"
-    );
 }

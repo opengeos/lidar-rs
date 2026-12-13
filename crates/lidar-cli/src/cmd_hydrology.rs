@@ -41,9 +41,8 @@ use crate::{
 pub(crate) fn run(
     command: Commands,
     verbosity: Verbosity,
-    timeout_secs: Option<f64>,
+    max_runtime_secs: Option<f64>,
 ) -> lidar::Result<()> {
-    let _ = (verbosity, timeout_secs);
     match command {
         Commands::MergeTree {
             input,
@@ -76,7 +75,7 @@ pub(crate) fn run(
                 dem_is_refined,
                 max_rating_curve_points,
             };
-            let control = make_cli_control(verbosity, timeout_secs)?;
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let res = match &dem {
                 Some(dem_path) => {
                     let dem_arr = load_raster::<f64>(dem_path, None)?;
@@ -652,6 +651,69 @@ pub(crate) fn run(
                         "--time-step must be finite and > 0, got {time_step}"
                     )));
                 }
+                if let Some(cn_val) = cn
+                    && (!cn_val.is_finite() || cn_val <= 0.0 || cn_val > 100.0)
+                {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--cn must be finite and in (0, 100], got {cn_val}"
+                    )));
+                }
+                if let Some(ref b) = breach {
+                    if let Some(md) = b.max_depth
+                        && (!md.is_finite() || md <= 0.0)
+                    {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--breach-max-depth must be finite and > 0, got {md}"
+                        )));
+                    }
+                    if let Some(ml) = b.max_length
+                        && ml == 0
+                    {
+                        return Err(lidar::Error::InvalidArgument(
+                            "--breach-max-length must be >= 1".into(),
+                        ));
+                    }
+                }
+                if let Some(ref rec) = fsm_recession {
+                    if !rec.et_cm_h.is_finite() || rec.et_cm_h < 0.0 {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--recession-et-cm-h must be finite and >= 0, got {}",
+                            rec.et_cm_h
+                        )));
+                    }
+                    if !rec.seepage_cm_h.is_finite() || rec.seepage_cm_h < 0.0 {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--recession-seepage-cm-h must be finite and >= 0, got {}",
+                            rec.seepage_cm_h
+                        )));
+                    }
+                    if !rec.max_recession_h.is_finite() || rec.max_recession_h <= 0.0 {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--recession-max-h must be finite and > 0, got {}",
+                            rec.max_recession_h
+                        )));
+                    }
+                }
+                if let Some(ref att) = fsm_attenuation {
+                    if !att.mean_travel_time_h.is_finite() || att.mean_travel_time_h < 0.0 {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--attenuate-travel-time-h must be finite and >= 0, got {}",
+                            att.mean_travel_time_h
+                        )));
+                    }
+                    if !att.dt_h.is_finite() || att.dt_h <= 0.0 {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--attenuate-dt-h must be finite and > 0, got {}",
+                            att.dt_h
+                        )));
+                    }
+                    if att.num_reservoirs == 0 || att.num_reservoirs > 64 {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "--attenuate-reservoirs must be between 1 and 64, got {}",
+                            att.num_reservoirs
+                        )));
+                    }
+                }
                 let delin_str = match delineation_method {
                     CliDelineationMethod::LevelSet => "level-set",
                     CliDelineationMethod::MergeTree => "merge-tree",
@@ -762,7 +824,7 @@ pub(crate) fn run(
                 export_graph: !no_graph,
                 ..Default::default()
             };
-            let control = make_cli_control(verbosity, timeout_secs)?;
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let res = run_pipeline_with_control(&input, &out_dir, &opts, &control)?;
             if json {
                 let mut val = serde_json::to_value(&res)
@@ -919,7 +981,7 @@ pub(crate) fn run(
                 compress,
                 ..Default::default()
             };
-            let control = make_cli_control(verbosity, timeout_secs)?;
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let res = delineate_depressions_tiled_with_control(
                 &input, &out_dir, &opts, &out_opts, &control,
             )?;
@@ -1403,7 +1465,7 @@ pub(crate) fn run(
                 }
             }
             let dem = load_raster::<f64>(&input, None)?;
-            let control = make_cli_control(verbosity, timeout_secs)?;
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let pipe = run_full_pipeline_in_memory_with_control(
                 &dem,
                 &InMemoryFullPipelineOptions {
@@ -1496,7 +1558,7 @@ pub(crate) fn run(
             if let (Some(c), Some(j)) = (out_csv.as_ref(), out_json.as_ref()) {
                 ensure_no_cli_path_collision(c, j)?;
             }
-            let control = make_cli_control(verbosity, timeout_secs)?;
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let mut dem = load_raster::<f64>(&input, None)?;
             control.check_cancelled()?;
             if kernel > 1 {
@@ -1542,12 +1604,10 @@ pub(crate) fn run(
             let likely_count = candidates.iter().filter(|c| c.is_likely_artifact).count();
             if let Some(ref csv_path) = out_csv {
                 ensure_parent_dir(csv_path)?;
-                ensure_no_cli_path_collision(&input, csv_path)?;
                 write_embankment_artifacts_csv(&candidates, csv_path)?;
             }
             if let Some(ref json_path) = out_json {
                 ensure_parent_dir(json_path)?;
-                ensure_no_cli_path_collision(&input, json_path)?;
                 let body = serde_json::to_string_pretty(&candidates)
                     .map_err(|e| lidar::Error::Algorithm(e.to_string()))?;
                 std::fs::write(json_path, body)?;

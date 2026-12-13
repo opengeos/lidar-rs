@@ -45,7 +45,7 @@ pub(crate) struct Cli {
     /// Suppress informational human-readable output on stdout (errors and --json output still print)
     #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
     quiet: bool,
-    /// Optional cooperative wall-clock limit in seconds for long-running workflows (pipeline, merge-tree, tiled-depressions, classify-artifacts, connectivity-graph)
+    /// Optional cooperative wall-clock limit in seconds for long-running workflows (pipeline, merge-tree, tiled-depressions, classify-artifacts, connectivity-graph, tiled lidar-to-dtm/chm; no-op on other commands)
     #[arg(long = "max-runtime-secs", global = true, value_name = "SECONDS")]
     max_runtime_secs: Option<f64>,
     #[command(subcommand)]
@@ -1839,9 +1839,9 @@ fn dispatch(
     command: Commands,
     lidar_cmd: Option<Vec<OsString>>,
     verbosity: Verbosity,
-    timeout_secs: Option<f64>,
+    max_runtime_secs: Option<f64>,
 ) -> lidar::Result<()> {
-    if let Some(secs) = timeout_secs {
+    if let Some(secs) = max_runtime_secs {
         helpers::parse_positive_duration("--max-runtime-secs", secs)?;
     }
     let cmd_started = Instant::now();
@@ -1860,7 +1860,7 @@ fn dispatch(
         | Commands::FlipDem { .. }
         | Commands::BreachDepressions { .. }
         | Commands::BurnCulverts { .. }
-        | Commands::SynthesizeCulverts { .. }) => cmd_filters::run(cmd, verbosity, timeout_secs)?,
+        | Commands::SynthesizeCulverts { .. }) => cmd_filters::run(cmd, verbosity)?,
         cmd @ (Commands::Polygonize { .. }
         | Commands::Mosaic { .. }
         | Commands::Reproject { .. }
@@ -1871,13 +1871,13 @@ fn dispatch(
         | Commands::JoinTables { .. }
         | Commands::CsvToVector { .. }
         | Commands::Preview(..)
-        | Commands::Info { .. }) => cmd_raster_ops::run(cmd, verbosity, timeout_secs)?,
+        | Commands::Info { .. }) => cmd_raster_ops::run(cmd, verbosity)?,
         cmd @ (Commands::ConvertLidar { .. }
         | Commands::ClassifyGround { .. }
         | Commands::LidarToDsm(..)
         | Commands::LidarToDtm(..)
         | Commands::LidarToChm(..)
-        | Commands::StreamLidar(..)) => cmd_pointcloud::run(cmd, verbosity, timeout_secs)?,
+        | Commands::StreamLidar(..)) => cmd_pointcloud::run(cmd, verbosity, max_runtime_secs)?,
         cmd @ (Commands::MergeTree { .. }
         | Commands::ExtractSinks { .. }
         | Commands::DelineateDepressions { .. }
@@ -1893,10 +1893,10 @@ fn dispatch(
         | Commands::AnimateInundation(..)
         | Commands::CnToRunoff { .. }
         | Commands::RatingCurves { .. }
-        | Commands::ConnectivityGraph(..)) => cmd_hydrology::run(cmd, verbosity, timeout_secs)?,
+        | Commands::ConnectivityGraph(..)) => cmd_hydrology::run(cmd, verbosity, max_runtime_secs)?,
         #[cfg(feature = "download")]
         cmd @ (Commands::Download(..) | Commands::NoaaAtlas14 { .. }) => {
-            cmd_federal::run(cmd, verbosity, timeout_secs)?
+            cmd_federal::run(cmd, verbosity)?
         }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();

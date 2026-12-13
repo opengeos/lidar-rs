@@ -10,12 +10,7 @@ use lidar::{
     download_federal_data, fetch_noaa_atlas14, parse_dataset_list, query_3dep_products,
 };
 
-pub(crate) fn run(
-    command: Commands,
-    verbosity: Verbosity,
-    timeout_secs: Option<f64>,
-) -> lidar::Result<()> {
-    let _ = (verbosity, timeout_secs);
+pub(crate) fn run(command: Commands, verbosity: Verbosity) -> lidar::Result<()> {
     match command {
         Commands::Download(args) => {
             let DownloadArgs {

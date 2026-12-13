@@ -13,12 +13,7 @@ use serde_json::json;
 use crate::helpers::{Verbosity, ensure_no_cli_path_collision, print_json};
 use crate::{Commands, PreviewArgs};
 
-pub(crate) fn run(
-    command: Commands,
-    verbosity: Verbosity,
-    timeout_secs: Option<f64>,
-) -> lidar::Result<()> {
-    let _ = (verbosity, timeout_secs);
+pub(crate) fn run(command: Commands, verbosity: Verbosity) -> lidar::Result<()> {
     match command {
         Commands::Polygonize {
             input,

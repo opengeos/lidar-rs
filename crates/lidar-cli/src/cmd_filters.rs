@@ -14,12 +14,7 @@ use serde_json::json;
 use crate::Commands;
 use crate::helpers::{Verbosity, ensure_no_cli_path_collision, ensure_parent_dir, print_json};
 
-pub(crate) fn run(
-    command: Commands,
-    verbosity: Verbosity,
-    timeout_secs: Option<f64>,
-) -> lidar::Result<()> {
-    let _ = (verbosity, timeout_secs);
+pub(crate) fn run(command: Commands, verbosity: Verbosity) -> lidar::Result<()> {
     match command {
         Commands::MeanFilter {
             input,

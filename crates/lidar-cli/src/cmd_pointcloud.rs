@@ -22,9 +22,8 @@ use crate::{Commands, DEFAULT_GROUND_CLASS, LidarToChmArgs, LidarToDsmArgs, Lida
 pub(crate) fn run(
     command: Commands,
     verbosity: Verbosity,
-    timeout_secs: Option<f64>,
+    max_runtime_secs: Option<f64>,
 ) -> lidar::Result<()> {
-    let _ = (verbosity, timeout_secs);
     match command {
         Commands::ConvertLidar {
             input,
@@ -176,7 +175,7 @@ pub(crate) fn run(
             };
             ground_filter.apply_to_dtm(&mut opts);
             let (cols, rows) = if tiled {
-                let control = make_cli_control(verbosity, timeout_secs)?;
+                let control = make_cli_control(verbosity, max_runtime_secs)?;
                 let tiled_opts = TiledPointCloudOptions {
                     tile_size,
                     overlap,
@@ -255,7 +254,7 @@ pub(crate) fn run(
                 let arr = lidar_to_chm_pit_free(&input, &output, &pf_opts)?;
                 (arr.width(), arr.height())
             } else if tiled {
-                let control = make_cli_control(verbosity, timeout_secs)?;
+                let control = make_cli_control(verbosity, max_runtime_secs)?;
                 let tiled_opts = TiledPointCloudOptions {
                     tile_size,
                     overlap,

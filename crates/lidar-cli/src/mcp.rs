@@ -1883,6 +1883,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn tool_timeout_kills_slow_child_deterministically() {
+        let (send, replies) = std::sync::mpsc::channel();
+        let mut s = Server::new(vec!["sh".into(), "-c".into(), "exec sleep 30".into()], send)
+            .with_tool_timeout(Some(Duration::from_millis(120)));
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": "timed",
+            "method": "tools/call",
+            "params": {"name": "info", "arguments": {"args": []}}
+        });
+        assert!(s.handle(&call.to_string()).is_none());
+        let raw = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected timeout reply well before sleep finishes");
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["id"], "timed");
+        assert_eq!(reply["result"]["isError"], Value::Bool(true));
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("timed out"),
+            "expected timeout diagnostic, got: {reply}"
+        );
+        s.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn batch_runs_calls_and_replies_together() {
         let (send, replies) = std::sync::mpsc::channel();
         let mut s = Server::new(vec!["sh".into(), "-c".into(), "echo done".into()], send);
