@@ -125,6 +125,10 @@ pub struct DelineateOptions {
     pub compress: bool,
     /// Whether to also export a unified multi-level GeoPackage (`depressions.gpkg`) with full attribute names.
     pub export_gpkg: bool,
+    /// Delineation algorithm (`DelineationMethod::LevelSet` by default, or `DelineationMethod::MergeTree`).
+    pub method: DelineationMethod,
+    /// Export exact merge-tree pour points (`pour_points.gpkg`) when `method == DelineationMethod::MergeTree` (default `false`).
+    pub export_pour_points: bool,
 }
 
 impl Default for DelineateOptions {
@@ -137,6 +141,8 @@ impl Default for DelineateOptions {
             bool_comb_tif: false,
             compress: false,
             export_gpkg: false,
+            method: DelineationMethod::LevelSet,
+            export_pour_points: false,
         }
     }
 }
@@ -158,6 +164,9 @@ pub struct DelineateResult {
     /// Optional unified multi-level GeoPackage path (`depressions.gpkg`) when `export_gpkg = true`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub gpkg_path: Option<PathBuf>,
+    /// Optional exact merge-tree pour points GeoPackage (`pour_points.gpkg`) when `method == DelineationMethod::MergeTree` and `export_pour_points = true`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pour_points_path: Option<PathBuf>,
     /// All delineated nested depressions across all sink regions.
     pub depressions: Vec<NestedDepression>,
     /// Maximum hierarchy level observed (`0` if no depressions).
@@ -1402,6 +1411,7 @@ pub fn delineate_depressions(
     let out_vec_file = out_dir.join("depressions.shp");
     let out_csv_file = out_dir.join("depressions_info.csv");
     let out_gpkg_file = out_dir.join("depressions.gpkg");
+    let out_pour_points_file = out_dir.join("pour_points.gpkg");
     let out_shp_dir = out_dir.join("shp-level");
 
     let mut out_paths: Vec<&Path> = vec![
@@ -1413,15 +1423,34 @@ pub fn delineate_depressions(
     if options.export_gpkg {
         out_paths.push(out_gpkg_file.as_path());
     }
+    if options.method == DelineationMethod::MergeTree && options.export_pour_points {
+        out_paths.push(out_pour_points_file.as_path());
+    }
     ensure_no_path_collision(in_sink, &out_paths)?;
 
     let sink = load_raster::<f64>(in_sink, None)?;
-    let mem = delineate_depressions_in_memory(
-        &sink,
-        options.min_size,
-        options.min_depth,
-        options.interval,
-    )?;
+    let (mem, mt_nodes) = match options.method {
+        DelineationMethod::LevelSet => (
+            delineate_depressions_in_memory(
+                &sink,
+                options.min_size,
+                options.min_depth,
+                options.interval,
+            )?,
+            None,
+        ),
+        DelineationMethod::MergeTree => {
+            let mt_opts = crate::merge_tree::MergeTreeOptions {
+                min_size: options.min_size,
+                min_depth: options.min_depth,
+                max_rating_curve_points: Some(0),
+                ..Default::default()
+            };
+            let mt =
+                crate::merge_tree::delineate_depressions_merge_tree_in_memory(&sink, &mt_opts)?;
+            (mt.depressions, Some(mt.nodes))
+        }
+    };
 
     save_raster(
         &mem.depression_level,
@@ -1443,6 +1472,19 @@ pub fn delineate_depressions(
         let p = out_dir.join("depressions.gpkg");
         write_depressions_vector(&mem.depression_id, &mem.depressions, &p)?;
         Some(p)
+    } else {
+        None
+    };
+
+    let pour_points_path = if options.export_pour_points
+        && let Some(ref nodes) = mt_nodes
+    {
+        crate::merge_tree::write_pour_points_vector(
+            nodes,
+            &sink.projection,
+            &out_pour_points_file,
+        )?;
+        Some(out_pour_points_file)
     } else {
         None
     };
@@ -1481,6 +1523,7 @@ pub fn delineate_depressions(
         csv_path: out_csv_file,
         level_shapefiles,
         gpkg_path,
+        pour_points_path,
         depressions: mem.depressions,
         max_level: mem.max_level,
         num_regions: mem.num_regions,

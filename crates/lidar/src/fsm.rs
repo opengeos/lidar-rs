@@ -52,6 +52,7 @@ use crate::inundation::{
     trace_downstream_away_from_source, validate_forcing_grids, validate_grid_alignment,
     validate_options_with_hyetograph,
 };
+use crate::merge_tree::MergeTreeNode;
 use crate::progress::ExecutionControl;
 use crate::region::safe_crs_metric_basis;
 use crate::slicing::{InMemoryDepressions, NestedDepression};
@@ -237,16 +238,36 @@ pub struct FsmHazardRasters {
     pub duration_h: Array2D<f64>,
 }
 
+/// Spatially variable Green-Ampt soil infiltration rasters aligned to the DEM.
+///
+/// Cells with finite, non-NoData values contribute to each depression's area-averaged
+/// effective Green-Ampt parameters; NoData cells fall back to scalar [`FsmForcing::green_ampt`]
+/// when supplied.
+#[derive(Debug, Clone)]
+pub struct SpatialGreenAmpt<'a> {
+    /// Saturated hydraulic conductivity raster (`cm/h`, finite and `>= 0`).
+    pub ks_cm_h: &'a Array2D<f64>,
+    /// Wetting-front capillary suction head raster (`cm`, finite and `>= 0`).
+    pub psi_cm: &'a Array2D<f64>,
+    /// Moisture deficit raster (`dimensionless`, finite and `>= 0`).
+    pub delta_theta: &'a Array2D<f64>,
+}
+
 /// Extended Fill-Spill-Merge hydrologic forcing options adding physically based
-/// Green-Ampt soil infiltration on top of [`InundationForcing`].
+/// Green-Ampt soil infiltration (scalar or spatially variable rasters) on top of
+/// [`InundationForcing`].
 #[derive(Debug, Clone, Default)]
 pub struct FsmForcing<'a> {
     /// Base spatially variable forcing (runoff coefficients, static infiltration raster,
     /// antecedent depth raster, and piecewise-constant hyetograph).
     pub base: InundationForcing<'a>,
-    /// Optional Green-Ampt wetting-front soil infiltration parameters applied dynamically
-    /// to depression beds during storm segments.
+    /// Optional scalar Green-Ampt wetting-front soil infiltration parameters applied dynamically
+    /// to depression beds during storm segments (also used as fallback for NoData cells in
+    /// `spatial_green_ampt`).
     pub green_ampt: Option<GreenAmptParams>,
+    /// Optional spatially variable Green-Ampt soil property rasters (`ks_cm_h`, `psi_cm`,
+    /// `delta_theta`) area-averaged per depression footprint.
+    pub spatial_green_ampt: Option<SpatialGreenAmpt<'a>>,
     /// Maximum sub-step duration in hours used to resolve Green-Ampt wetting-front decay
     /// inside long or constant-rainfall segments (`None` defaults to `0.25` h).
     pub green_ampt_substep_h: Option<f64>,
@@ -348,6 +369,8 @@ struct BasinNode {
     static_loss_rate_m3_h: f64,
     /// Current dynamic Green-Ampt vertical infiltration loss rate (`m^3/h`).
     ga_loss_rate_m3_h: f64,
+    /// Effective Green-Ampt soil parameters for this basin's bed (`None` when disabled).
+    ga_params: Option<GreenAmptParams>,
     /// Cumulative Green-Ampt infiltrated depth over this basin's bed (`cm`).
     ga_cum_infil_cm: f64,
     /// Total active vertical infiltration loss rate over this basin's footprint (`m^3/h`).
@@ -445,6 +468,7 @@ fn find_topographic_outlet(
     children_map: &HashMap<u32, Vec<u32>>,
     parent_map: &HashMap<u32, u32>,
     pixels_by_id: &HashMap<u32, Vec<usize>>,
+    merge_tree_node: Option<&MergeTreeNode>,
     scratch: &mut OutletSearchScratch,
 ) -> Option<TopographicOutlet> {
     let mut desc_ids: HashSet<u32> = HashSet::new();
@@ -487,6 +511,81 @@ fn find_topographic_outlet(
         scratch.in_source[idx] = true;
         scratch.visited_pf[idx] = pf_gen;
         scratch.parent_cell[idx] = usize::MAX;
+    }
+
+    // Fast path: when exact MergeTree pour-point coordinates are available for a non-root
+    // saddle (or DEM-grounded root), trace directly downhill from the pour-point cell or its
+    // lowest outside neighbor before falling back to a full outward Priority-Flood scan.
+    if let Some(mt_node) = merge_tree_node
+        && mt_node.pour_point_row < h
+        && mt_node.pour_point_col < w
+        && mt_node.saddle_elev.is_finite()
+    {
+        let pp_r = mt_node.pour_point_row;
+        let pp_c = mt_node.pour_point_col;
+        let pp_idx = pp_r * w + pp_c;
+        let mut cands: Vec<(f64, usize, Option<usize>)> = Vec::with_capacity(9);
+        let pp_z = zdata[pp_idx];
+        if !scratch.in_source[pp_idx] && pp_z.is_finite() && !pp_z.rd_eq(z_nd) {
+            cands.push((pp_z, pp_idx, None));
+        } else {
+            for d in 1..=8 {
+                let nr = pp_r as isize + D8Y[d] as isize;
+                let nc = pp_c as isize + D8X[d] as isize;
+                if nr >= 0 && nc >= 0 && nr < h as isize && nc < w as isize {
+                    let nidx = (nr as usize) * w + (nc as usize);
+                    if !scratch.in_source[nidx] {
+                        let nz = zdata[nidx];
+                        if nz.is_finite() && !nz.rd_eq(z_nd) {
+                            cands.push((nz, nidx, Some(pp_idx)));
+                        }
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (cand_z, cand_idx, origin_opt) in cands {
+            if cand_z > mt_node.saddle_elev + 1e-6 {
+                break;
+            }
+            scratch.trace_gen = scratch.trace_gen.wrapping_add(1);
+            if scratch.trace_gen == 0 {
+                scratch.trace_seen.fill(0);
+                scratch.trace_gen = 1;
+            }
+            if let Some((down_trace, target_dep)) = trace_downstream_away_from_source(
+                cand_idx,
+                w,
+                h,
+                fdata,
+                exterior_nodata,
+                dep_ids,
+                &scratch.in_source,
+                &desc_ids,
+                &ancestor_ids,
+                &mut scratch.drains_to_source,
+                &mut scratch.trapped_in_pit,
+                pf_gen,
+                &mut scratch.trace_seen,
+                scratch.trace_gen,
+            ) {
+                let mut cells: Vec<(usize, usize)> = Vec::with_capacity(down_trace.len() + 1);
+                if let Some(orig) = origin_opt {
+                    cells.push((orig % w, orig / w));
+                }
+                for idx in down_trace {
+                    cells.push((idx % w, idx / w));
+                }
+                for &idx in &source_cells {
+                    scratch.in_source[idx] = false;
+                }
+                return Some(TopographicOutlet {
+                    to_dep_id: target_dep,
+                    spill_elev: mt_node.saddle_elev.max(cand_z),
+                    cells,
+                });
+            }
+        }
     }
 
     // Seed min-heap with perimeter cells of source footprint.
@@ -967,8 +1066,7 @@ pub fn simulate_fill_spill_merge_in_memory_with_control(
 ) -> Result<FsmSimulationResult> {
     let fsm_forcing = FsmForcing {
         base: forcing.clone(),
-        green_ampt: None,
-        green_ampt_substep_h: None,
+        ..Default::default()
     };
     simulate_fill_spill_merge_impl(
         dem_refined,
@@ -976,6 +1074,7 @@ pub fn simulate_fill_spill_merge_in_memory_with_control(
         depressions,
         options,
         &fsm_forcing,
+        None,
         None,
         control,
     )
@@ -1017,19 +1116,66 @@ pub fn simulate_fill_spill_merge_with_green_ampt_in_memory_with_control(
         options,
         forcing,
         None,
+        None,
+        control,
+    )
+}
+
+/// Runs dynamic Fill-Spill-Merge routing using precomputed exact [`MergeTreeNode`] pour
+/// points to accelerate topographic spill-outlet discovery.
+pub fn simulate_fill_spill_merge_with_merge_tree_in_memory(
+    dem_refined: &Array2D<f64>,
+    sink: &Array2D<f64>,
+    depressions: &InMemoryDepressions,
+    merge_tree_nodes: &[MergeTreeNode],
+    options: &SimulateInundationOptions,
+    forcing: &FsmForcing<'_>,
+) -> Result<FsmSimulationResult> {
+    simulate_fill_spill_merge_with_merge_tree_in_memory_with_control(
+        dem_refined,
+        sink,
+        depressions,
+        merge_tree_nodes,
+        options,
+        forcing,
+        &ExecutionControl::default(),
+    )
+}
+
+/// Runs [`simulate_fill_spill_merge_with_merge_tree_in_memory`] with progress reporting and
+/// cooperative cancellation via [`ExecutionControl`].
+pub fn simulate_fill_spill_merge_with_merge_tree_in_memory_with_control(
+    dem_refined: &Array2D<f64>,
+    sink: &Array2D<f64>,
+    depressions: &InMemoryDepressions,
+    merge_tree_nodes: &[MergeTreeNode],
+    options: &SimulateInundationOptions,
+    forcing: &FsmForcing<'_>,
+    control: &ExecutionControl,
+) -> Result<FsmSimulationResult> {
+    simulate_fill_spill_merge_impl(
+        dem_refined,
+        sink,
+        depressions,
+        options,
+        forcing,
+        None,
+        Some(merge_tree_nodes),
         control,
     )
 }
 
 /// Internal variant accepting full [`FsmForcing`], precomputed resolved D8 flow directions,
-/// and [`ExecutionControl`].
-pub(crate) fn simulate_fill_spill_merge_with_forcing_and_flowdirs_and_control(
+/// optional MergeTree nodes for O(1) pour-point outlet discovery, and [`ExecutionControl`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree(
     dem_refined: &Array2D<f64>,
     sink: &Array2D<f64>,
     depressions: &InMemoryDepressions,
     options: &SimulateInundationOptions,
     forcing: &FsmForcing<'_>,
     flowdirs: &Array2D<D8Flowdir>,
+    merge_tree_nodes: Option<&[MergeTreeNode]>,
     control: &ExecutionControl,
 ) -> Result<FsmSimulationResult> {
     if flowdirs.width() != dem_refined.width() || flowdirs.height() != dem_refined.height() {
@@ -1048,10 +1194,12 @@ pub(crate) fn simulate_fill_spill_merge_with_forcing_and_flowdirs_and_control(
         options,
         forcing,
         Some(flowdirs),
+        merge_tree_nodes,
         control,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_fill_spill_merge_impl(
     dem_refined: &Array2D<f64>,
     sink: &Array2D<f64>,
@@ -1059,6 +1207,7 @@ fn simulate_fill_spill_merge_impl(
     options: &SimulateInundationOptions,
     fsm_forcing: &FsmForcing<'_>,
     precomputed_flowdirs: Option<&Array2D<D8Flowdir>>,
+    merge_tree_nodes: Option<&[MergeTreeNode]>,
     control: &ExecutionControl,
 ) -> Result<FsmSimulationResult> {
     control.check_cancelled()?;
@@ -1067,6 +1216,31 @@ fn simulate_fill_spill_merge_impl(
     if let Some(ga) = green_ampt {
         ga.validate()?;
     }
+    let spatial_ga = fsm_forcing.spatial_green_ampt.as_ref();
+    if let Some(sga) = spatial_ga {
+        validate_grid_alignment(dem_refined, sga.ks_cm_h, "spatial_green_ampt.ks_cm_h")?;
+        validate_grid_alignment(dem_refined, sga.psi_cm, "spatial_green_ampt.psi_cm")?;
+        validate_grid_alignment(
+            dem_refined,
+            sga.delta_theta,
+            "spatial_green_ampt.delta_theta",
+        )?;
+        for (label, arr) in [
+            ("spatial_green_ampt.ks_cm_h", sga.ks_cm_h),
+            ("spatial_green_ampt.psi_cm", sga.psi_cm),
+            ("spatial_green_ampt.delta_theta", sga.delta_theta),
+        ] {
+            let nd = arr.no_data();
+            for &v in arr.data() {
+                if v.is_finite() && !v.rd_eq(nd) && v < 0.0 {
+                    return Err(Error::InvalidArgument(format!(
+                        "{label} contains negative value {v}"
+                    )));
+                }
+            }
+        }
+    }
+    let has_green_ampt = green_ampt.is_some() || spatial_ga.is_some();
     let ga_substep_h = fsm_forcing.green_ampt_substep_h.unwrap_or(0.25);
     if !ga_substep_h.is_finite() || ga_substep_h <= 0.0 {
         return Err(Error::InvalidArgument(format!(
@@ -1366,6 +1540,9 @@ fn simulate_fill_spill_merge_impl(
         Some("Discovering topographic spill outlets".into()),
     );
     let exterior_nodata = compute_exterior_nodata_mask(fdata, w, h);
+    let mt_by_id: HashMap<u32, &MergeTreeNode> = merge_tree_nodes
+        .map(|nodes| nodes.iter().map(|node| (node.id, node)).collect())
+        .unwrap_or_default();
     #[cfg(feature = "parallel")]
     let outlets: Vec<Option<TopographicOutlet>> = {
         let pool = std::sync::Mutex::new(Vec::<OutletSearchScratch>::new());
@@ -1390,6 +1567,7 @@ fn simulate_fill_spill_merge_impl(
                     &children_map,
                     &parent_map,
                     &pixels_by_id,
+                    mt_by_id.get(&d.id).copied(),
                     &mut scratch,
                 );
                 pool.lock().unwrap_or_else(|e| e.into_inner()).push(scratch);
@@ -1416,6 +1594,7 @@ fn simulate_fill_spill_merge_impl(
                     &children_map,
                     &parent_map,
                     &pixels_by_id,
+                    mt_by_id.get(&d.id).copied(),
                     &mut scratch,
                 )
             })
@@ -1434,10 +1613,12 @@ fn simulate_fill_spill_merge_impl(
     // Subtree capacities, rim elevations, and infiltration loss rates propagate bottom-up in O(m),
     // and each compound parent's owned rim cells receive their exact subtree `threshold_vol`.
     let m = depressions.depressions.len();
-    type OwnedCellData = (Vec<(f64, usize)>, Vec<f64>, f64);
+    type OwnedCellData = (Vec<(f64, usize)>, Vec<f64>, f64, [f64; 3], usize);
     let collect_owned = |d: &NestedDepression| -> OwnedCellData {
         let mut cells: Vec<(f64, usize)> = Vec::new();
         let mut owned_loss = 0.0f64;
+        let mut ga_sums = [0.0f64; 3];
+        let mut ga_cnt = 0usize;
         if let Some(pts) = pixels_by_id.get(&d.id) {
             cells.reserve(pts.len());
             for &gi in pts {
@@ -1455,6 +1636,25 @@ fn simulate_fill_spill_merge_impl(
                             owned_loss += (v / 100.0) * cell_area;
                         }
                     }
+                    if let Some(sga) = spatial_ga {
+                        let ks = sga.ks_cm_h.get_i(gi);
+                        let psi = sga.psi_cm.get_i(gi);
+                        let dth = sga.delta_theta.get_i(gi);
+                        let ks_ok = ks.is_finite() && !ks.rd_eq(sga.ks_cm_h.no_data());
+                        let psi_ok = psi.is_finite() && !psi.rd_eq(sga.psi_cm.no_data());
+                        let dth_ok = dth.is_finite() && !dth.rd_eq(sga.delta_theta.no_data());
+                        if ks_ok && psi_ok && dth_ok {
+                            ga_sums[0] += ks;
+                            ga_sums[1] += psi;
+                            ga_sums[2] += dth;
+                            ga_cnt += 1;
+                        } else if let Some(fb) = green_ampt {
+                            ga_sums[0] += fb.ks_cm_h;
+                            ga_sums[1] += fb.psi_cm;
+                            ga_sums[2] += fb.delta_theta;
+                            ga_cnt += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1468,7 +1668,7 @@ fn simulate_fill_spill_merge_impl(
                 prefix.push(acc);
             }
         }
-        (cells, prefix, owned_loss)
+        (cells, prefix, owned_loss, ga_sums, ga_cnt)
     };
 
     #[cfg(feature = "parallel")]
@@ -1490,8 +1690,10 @@ fn simulate_fill_spill_merge_impl(
     let mut subtree_max_z = vec![f64::NEG_INFINITY; m];
     let mut subtree_z_sum_above_min = vec![0.0f64; m];
     let mut subtree_loss_rate = vec![0.0f64; m];
+    let mut subtree_ga_sums = vec![[0.0f64; 3]; m];
+    let mut subtree_ga_cnt = vec![0usize; m];
 
-    for (idx, (cells, prefix, loss)) in owned_data.into_iter().enumerate() {
+    for (idx, (cells, prefix, loss, ga_sums, ga_cnt)) in owned_data.into_iter().enumerate() {
         let cnt = cells.len();
         if cnt > 0 {
             let zmin = cells[0].0;
@@ -1504,6 +1706,8 @@ fn simulate_fill_spill_merge_impl(
             subtree_z_sum_above_min[idx] = prefix[cnt];
         }
         subtree_loss_rate[idx] = loss;
+        subtree_ga_sums[idx] = ga_sums;
+        subtree_ga_cnt[idx] = ga_cnt;
         owned_cells.push(cells);
         owned_prefix.push(prefix);
     }
@@ -1541,6 +1745,10 @@ fn simulate_fill_spill_merge_impl(
                 z_rim = z_rims[cidx];
             }
             subtree_loss_rate[dep_idx] += subtree_loss_rate[cidx];
+            subtree_ga_sums[dep_idx][0] += subtree_ga_sums[cidx][0];
+            subtree_ga_sums[dep_idx][1] += subtree_ga_sums[cidx][1];
+            subtree_ga_sums[dep_idx][2] += subtree_ga_sums[cidx][2];
+            subtree_ga_cnt[dep_idx] += subtree_ga_cnt[cidx];
             let n_b = subtree_count[cidx];
             if n_b == 0 {
                 continue;
@@ -1753,6 +1961,20 @@ fn simulate_fill_spill_merge_impl(
             footprint_area_m2: subtree_count[dep_idx] as f64 * cell_area,
             static_loss_rate_m3_h: loss_rate_m3_h,
             ga_loss_rate_m3_h: 0.0,
+            ga_params: if spatial_ga.is_some() {
+                if subtree_ga_cnt[dep_idx] > 0 {
+                    let denom = subtree_ga_cnt[dep_idx] as f64;
+                    Some(GreenAmptParams {
+                        ks_cm_h: subtree_ga_sums[dep_idx][0] / denom,
+                        psi_cm: subtree_ga_sums[dep_idx][1] / denom,
+                        delta_theta: subtree_ga_sums[dep_idx][2] / denom,
+                    })
+                } else {
+                    green_ampt
+                }
+            } else {
+                green_ampt
+            },
             ga_cum_infil_cm: 0.0,
             loss_rate_m3_h,
             state: if is_leaf {
@@ -1828,7 +2050,7 @@ fn simulate_fill_spill_merge_impl(
     }
     let mut total_segments = 0usize;
     for &(dt, _, in_storm) in &raw_segments {
-        if in_storm && green_ampt.is_some() && dt.is_finite() && dt > ga_substep_h + 1e-12 {
+        if in_storm && has_green_ampt && dt.is_finite() && dt > ga_substep_h + 1e-12 {
             let n_sub_f = (dt / ga_substep_h).ceil();
             if !n_sub_f.is_finite() || n_sub_f > MAX_GREEN_AMPT_SUBSTEPS as f64 {
                 return Err(Error::InvalidArgument(format!(
@@ -1847,7 +2069,7 @@ fn simulate_fill_spill_merge_impl(
     }
     let mut segments: Vec<(f64, f64, bool, bool)> = Vec::with_capacity(total_segments);
     for (dt, rain_m_h, in_storm) in raw_segments {
-        if in_storm && green_ampt.is_some() && dt.is_finite() && dt > ga_substep_h + 1e-12 {
+        if in_storm && has_green_ampt && dt.is_finite() && dt > ga_substep_h + 1e-12 {
             let n_sub = (dt / ga_substep_h).ceil() as usize;
             let sub_dt = dt / n_sub as f64;
             for _ in 0..n_sub {
@@ -1929,7 +2151,7 @@ fn simulate_fill_spill_merge_impl(
         waiting_indices: &mut Vec<usize>,
         t_now: f64,
         in_storm_window: bool,
-        green_ampt: Option<GreenAmptParams>,
+        _green_ampt: Option<GreenAmptParams>,
         rem_seg_dt_h: f64,
         num_merge_events: &mut usize,
         fill_time_data: &mut [f64],
@@ -2004,7 +2226,7 @@ fn simulate_fill_spill_merge_impl(
                 }
                 p.local_cat_area_m2 = merged_cat;
                 p.local_eff_cat_area_m2 = merged_eff_cat;
-                if let Some(ga) = green_ampt {
+                if let Some(ga) = p.ga_params {
                     if p.footprint_area_m2 > 0.0 {
                         p.ga_cum_infil_cm = child_ga_weighted / p.footprint_area_m2;
                     }
@@ -2276,10 +2498,13 @@ fn simulate_fill_spill_merge_impl(
             }
             topology_dirty = true;
         }
-        if let Some(ga) = green_ampt {
+        if has_green_ampt {
             let mut any_loss_increased = false;
             for &i in &live_indices {
                 let b = &mut basins[i];
+                let Some(ga) = b.ga_params else {
+                    continue;
+                };
                 let prev_loss = b.loss_rate_m3_h;
                 let ga_rate_m_h = if in_storm_window && seg_dt.is_finite() {
                     let f_new = solve_green_ampt_ponded(ga, b.ga_cum_infil_cm, seg_dt);
@@ -3742,17 +3967,77 @@ fn hypso_state_at_wse(elevs: &[f64], pref_v: &[f64], cell_area: f64, wse: f64) -
 /// satisfy `dV/dt = -r * A_wet(W)` while hypsometric storage satisfies `dV/dW = A_wet(W)`,
 /// yielding exact piecewise-analytical stage recession `dW/dt = -r` across every cell's
 /// hypsometric step. A cell at elevation `z < W_0` dries at exact time `(W_0 - z) / r` after
-/// storm end, conserving volume `total_drained_m3 + remaining_volume_m3 == initial_stored_m3`
-/// to machine precision.
+/// Optional spatially variable evapotranspiration and seepage rate rasters for
+/// [`simulate_post_storm_recession_with_forcing`].
+///
+/// Cells with finite, non-NoData values override the scalar rates in [`RecessionOptions`]
+/// (area-averaged per active pool and per split child pool); NoData cells fall back to the
+/// scalar `options.et_cm_h` / `options.seepage_cm_h`.
+#[derive(Debug, Clone, Default)]
+pub struct RecessionForcing<'a> {
+    /// Optional spatially variable evapotranspiration rate raster (`cm/h`, finite and `>= 0`).
+    pub et_cm_h: Option<&'a Array2D<f64>>,
+    /// Optional spatially variable vertical seepage rate raster (`cm/h`, finite and `>= 0`).
+    pub seepage_cm_h: Option<&'a Array2D<f64>>,
+}
+
+/// Simulates post-storm drainage and pond recession of residual depression storage after an
+/// FSM simulation ends, driven by evapotranspiration (`et_cm_h`) and vertical seepage
+/// (`seepage_cm_h`) with hierarchical pool splitting at internal merge saddles.
+///
+/// For uniform scalar rates, this delegates to [`simulate_post_storm_recession_with_forcing`]
+/// with empty spatial forcing. Volume is conserved to machine precision:
+/// `total_drained_m3 + remaining_volume_m3 == initial_stored_m3`.
 pub fn simulate_post_storm_recession(
     dem: &Array2D<f64>,
     depressions: &InMemoryDepressions,
     fsm: &FsmSimulationResult,
     options: &RecessionOptions,
 ) -> Result<RecessionResult> {
+    simulate_post_storm_recession_with_forcing(
+        dem,
+        depressions,
+        fsm,
+        options,
+        &RecessionForcing::default(),
+    )
+}
+
+/// Simulates post-storm drainage and pond recession with optional spatially variable
+/// evapotranspiration and seepage rasters ([`RecessionForcing`]) and hierarchical pool
+/// splitting when compound merged lakes drop below their internal merge saddles.
+pub fn simulate_post_storm_recession_with_forcing(
+    dem: &Array2D<f64>,
+    depressions: &InMemoryDepressions,
+    fsm: &FsmSimulationResult,
+    options: &RecessionOptions,
+    forcing: &RecessionForcing<'_>,
+) -> Result<RecessionResult> {
     options.validate()?;
     validate_grid_alignment(dem, &depressions.depression_id, "depression_id")?;
     validate_grid_alignment(dem, &fsm.fill_time, "fill_time")?;
+    if let Some(et_arr) = forcing.et_cm_h {
+        validate_grid_alignment(dem, et_arr, "recession.et_cm_h")?;
+        let nd = et_arr.no_data();
+        for &v in et_arr.data() {
+            if v.is_finite() && !v.rd_eq(nd) && v < 0.0 {
+                return Err(Error::InvalidArgument(format!(
+                    "recession.et_cm_h contains negative value {v}"
+                )));
+            }
+        }
+    }
+    if let Some(seep_arr) = forcing.seepage_cm_h {
+        validate_grid_alignment(dem, seep_arr, "recession.seepage_cm_h")?;
+        let nd = seep_arr.no_data();
+        for &v in seep_arr.data() {
+            if v.is_finite() && !v.rd_eq(nd) && v < 0.0 {
+                return Err(Error::InvalidArgument(format!(
+                    "recession.seepage_cm_h contains negative value {v}"
+                )));
+            }
+        }
+    }
 
     let w = dem.width();
     let h = dem.height();
@@ -3781,9 +4066,12 @@ pub fn simulate_post_storm_recession(
         });
     }
 
+    let mut dep_by_id: HashMap<u32, &NestedDepression> =
+        HashMap::with_capacity(depressions.depressions.len());
     let mut children_map: HashMap<u32, Vec<u32>> =
         HashMap::with_capacity(depressions.depressions.len());
     for d in &depressions.depressions {
+        dep_by_id.insert(d.id, d);
         children_map.insert(d.id, d.children_ids.clone());
     }
     let mut merged_in_storm: HashSet<u32> = HashSet::new();
@@ -3799,43 +4087,43 @@ pub fn simulate_post_storm_recession(
         }
     }
 
-    let rate_m_h = (options.et_cm_h + options.seepage_cm_h) / 100.0;
     let max_t = options.max_recession_h;
 
-    struct WetBasinRecession {
-        elevs: Vec<f64>,
-        pref_v: Vec<f64>,
-        v0: f64,
-        w0: f64,
-        t_empty: f64,
-    }
+    let cell_rate_m_h = |gi: usize| -> f64 {
+        let et = if let Some(et_arr) = forcing.et_cm_h {
+            let v = et_arr.get_i(gi);
+            if v.is_finite() && !v.rd_eq(et_arr.no_data()) {
+                v
+            } else {
+                options.et_cm_h
+            }
+        } else {
+            options.et_cm_h
+        };
+        let seep = if let Some(seep_arr) = forcing.seepage_cm_h {
+            let v = seep_arr.get_i(gi);
+            if v.is_finite() && !v.rd_eq(seep_arr.no_data()) {
+                v
+            } else {
+                options.seepage_cm_h
+            }
+        } else {
+            options.seepage_cm_h
+        };
+        (et + seep) / 100.0
+    };
 
-    let mut wet_basins: Vec<WetBasinRecession> = Vec::new();
-    let mut total_drained_m3 = 0.0f64;
-    let mut remaining_volume_m3 = 0.0f64;
-    let mut drained_basin_count = 0usize;
-
-    for b in &fsm.basins {
-        if b.merge_time_h.is_some() {
-            continue;
-        }
-        let v0 = b.final_volume_m3.min(b.capacity_m3);
-        if !v0.is_finite() || v0 <= 1e-12 {
-            continue;
-        }
-
-        // Collect cells owned by this basin plus any descendants that merged into it during
-        // the storm (unmerged children retain their own separate pools).
-        let mut owned_ids: Vec<u32> = vec![b.dep_id];
+    let collect_subtree_cells = |root_id: u32| -> Vec<(f64, usize)> {
+        let mut owned_ids: Vec<u32> = vec![root_id];
         let mut stack: Vec<u32> = children_map
-            .get(&b.dep_id)
+            .get(&root_id)
             .cloned()
             .unwrap_or_default()
             .into_iter()
             .filter(|cid| merged_in_storm.contains(cid))
             .collect();
         let mut seen: HashSet<u32> = HashSet::new();
-        seen.insert(b.dep_id);
+        seen.insert(root_id);
         while let Some(cid) = stack.pop() {
             if seen.insert(cid) {
                 owned_ids.push(cid);
@@ -3848,7 +4136,6 @@ pub fn simulate_post_storm_recession(
                 }
             }
         }
-
         let mut cells: Vec<(f64, usize)> = Vec::new();
         for id in owned_ids {
             if let Some(pts) = pixels_by_id.get(&id) {
@@ -3860,10 +4147,11 @@ pub fn simulate_post_storm_recession(
                 }
             }
         }
-        if cells.is_empty() {
-            continue;
-        }
         cells.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        cells
+    };
+
+    let build_hypso_curve = |cells: &[(f64, usize)]| -> (Vec<f64>, Vec<f64>) {
         let k = cells.len();
         let elevs: Vec<f64> = cells.iter().map(|&(z, _)| z).collect();
         let mut pref_v = Vec::with_capacity(k);
@@ -3873,18 +4161,226 @@ pub fn simulate_post_storm_recession(
             v_cum += (i as f64) * cell_area * (elevs[i] - elevs[i - 1]);
             pref_v.push(v_cum);
         }
+        (elevs, pref_v)
+    };
 
-        let pos = pref_v.partition_point(|&v| v <= v0).saturating_sub(1);
-        let extra = (v0 - pref_v[pos]).max(0.0);
-        let w0 = elevs[pos] + extra / (((pos + 1) as f64) * cell_area);
+    let avg_rate_m_h = |cells: &[(f64, usize)]| -> f64 {
+        if cells.is_empty() {
+            return (options.et_cm_h + options.seepage_cm_h) / 100.0;
+        }
+        let sum: f64 = cells.iter().map(|&(_, gi)| cell_rate_m_h(gi)).sum();
+        sum / (cells.len() as f64)
+    };
 
-        // Assign per-cell drain times for all cells wet at storm end (`z < w0`).
+    struct RecessionPhase {
+        elevs: Vec<f64>,
+        pref_v: Vec<f64>,
+        v_start: f64,
+        w_start: f64,
+        t_start: f64,
+        t_split: f64, // finite when this compound pool splits into children at `t_split`; INF for terminal pools
+        t_empty: f64,
+        rate_m_h: f64,
+    }
+
+    let mut phases: Vec<RecessionPhase> = Vec::new();
+    let mut initial_total_vol = 0.0f64;
+    let mut drained_basin_count = 0usize;
+
+    // Recursively build receding phases for a pool starting at `(t_start, w_start)`, splitting
+    // compound pools at their internal merge saddle `z_split` into independent child sub-pools.
+    type CellCollector<'a> = &'a dyn Fn(u32) -> Vec<(f64, usize)>;
+    type HypsoBuilder<'a> = &'a dyn Fn(&[(f64, usize)]) -> (Vec<f64>, Vec<f64>);
+    type RateAverager<'a> = &'a dyn Fn(&[(f64, usize)]) -> f64;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_pool_phases(
+        dep_id: u32,
+        t_start: f64,
+        w_start: f64,
+        v_cap_opt: Option<f64>,
+        max_t: f64,
+        cell_area: f64,
+        zdata: &[f64],
+        z_nd: f64,
+        dep_by_id: &HashMap<u32, &NestedDepression>,
+        children_map: &HashMap<u32, Vec<u32>>,
+        merged_in_storm: &HashSet<u32>,
+        pixels_by_id: &HashMap<u32, Vec<usize>>,
+        collect_subtree_cells: CellCollector<'_>,
+        build_hypso_curve: HypsoBuilder<'_>,
+        avg_rate_m_h: RateAverager<'_>,
+        drain_data: &mut [f64],
+        phases: &mut Vec<RecessionPhase>,
+    ) {
+        let cells = collect_subtree_cells(dep_id);
+        if cells.is_empty() {
+            return;
+        }
+        let (elevs, pref_v) = build_hypso_curve(&cells);
+        let (v_at_w, _) = hypso_state_at_wse(&elevs, &pref_v, cell_area, w_start);
+        let v_start = v_cap_opt.map_or(v_at_w, |v| v.min(v_at_w));
+        if !v_start.is_finite() || v_start <= 1e-12 {
+            return;
+        }
+        let rate_m_h = avg_rate_m_h(&cells);
+
+        let merged_kids: Vec<u32> = children_map
+            .get(&dep_id)
+            .map(|kids| {
+                kids.iter()
+                    .copied()
+                    .filter(|cid| merged_in_storm.contains(cid))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Determine internal split saddle elevation across direct merged children.
+        let z_split = merged_kids
+            .iter()
+            .filter_map(|cid| dep_by_id.get(cid).map(|d| d.max_elev))
+            .filter(|z| z.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        if !merged_kids.is_empty() && z_split.is_finite() && z_split > elevs[0] + 1e-12 {
+            let t_split = if w_start <= z_split + 1e-12 {
+                t_start
+            } else if rate_m_h > 0.0 {
+                t_start + ((w_start - z_split) / rate_m_h).max(0.0)
+            } else {
+                f64::INFINITY
+            };
+
+            if t_split > t_start + 1e-12 {
+                // Compound phase above `z_split`: assign drain times for cells at or above `z_split`.
+                for &(z, gi) in &cells {
+                    if z >= z_split - 1e-12 && z < w_start - 1e-12 {
+                        let t_dry = if rate_m_h > 0.0 {
+                            t_start + ((w_start - z) / rate_m_h).max(0.0)
+                        } else {
+                            f64::INFINITY
+                        };
+                        drain_data[gi] = if t_dry <= max_t + 1e-12 {
+                            t_dry.min(max_t)
+                        } else {
+                            f64::INFINITY
+                        };
+                    }
+                }
+                if t_split > max_t + 1e-12 {
+                    // Does not split before `max_t`; remaining wet cells stay inundated through `max_t`.
+                    for &(z, gi) in &cells {
+                        if z < z_split - 1e-12 {
+                            drain_data[gi] = f64::INFINITY;
+                        }
+                    }
+                    let t_empty = if rate_m_h > 0.0 {
+                        t_start + ((w_start - elevs[0]) / rate_m_h).max(0.0)
+                    } else {
+                        f64::INFINITY
+                    };
+                    phases.push(RecessionPhase {
+                        elevs,
+                        pref_v,
+                        v_start,
+                        w_start,
+                        t_start,
+                        t_split: f64::INFINITY,
+                        t_empty,
+                        rate_m_h,
+                    });
+                    return;
+                }
+                phases.push(RecessionPhase {
+                    elevs,
+                    pref_v,
+                    v_start,
+                    w_start,
+                    t_start,
+                    t_split,
+                    t_empty: t_split,
+                    rate_m_h,
+                });
+            }
+
+            // Split at `(t_split, w_child)` into each direct merged child plus any owned cells
+            // of `dep_id` that lie below `w_child` so volume is conserved exactly.
+            let w_child = w_start.min(z_split);
+            for cid in merged_kids {
+                build_pool_phases(
+                    cid,
+                    t_split,
+                    w_child,
+                    None,
+                    max_t,
+                    cell_area,
+                    zdata,
+                    z_nd,
+                    dep_by_id,
+                    children_map,
+                    merged_in_storm,
+                    pixels_by_id,
+                    collect_subtree_cells,
+                    build_hypso_curve,
+                    avg_rate_m_h,
+                    drain_data,
+                    phases,
+                );
+            }
+            if let Some(own_pts) = pixels_by_id.get(&dep_id) {
+                let mut residual: Vec<(f64, usize)> = Vec::new();
+                for &gi in own_pts {
+                    let z = zdata[gi];
+                    if z.is_finite() && !z.rd_eq(z_nd) && z < w_child - 1e-12 {
+                        residual.push((z, gi));
+                    }
+                }
+                if !residual.is_empty() {
+                    residual.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let (r_elevs, r_pref) = build_hypso_curve(&residual);
+                    let (r_vol, _) = hypso_state_at_wse(&r_elevs, &r_pref, cell_area, w_child);
+                    if r_vol > 1e-12 {
+                        let r_rate = avg_rate_m_h(&residual);
+                        for &(z, gi) in &residual {
+                            let t_dry = if r_rate > 0.0 {
+                                t_split + ((w_child - z) / r_rate).max(0.0)
+                            } else {
+                                f64::INFINITY
+                            };
+                            drain_data[gi] = if t_dry <= max_t + 1e-12 {
+                                t_dry.min(max_t)
+                            } else {
+                                f64::INFINITY
+                            };
+                        }
+                        let t_empty = if r_rate > 0.0 {
+                            t_split + ((w_child - r_elevs[0]) / r_rate).max(0.0)
+                        } else {
+                            f64::INFINITY
+                        };
+                        phases.push(RecessionPhase {
+                            elevs: r_elevs,
+                            pref_v: r_pref,
+                            v_start: r_vol,
+                            w_start: w_child,
+                            t_start: t_split,
+                            t_split: f64::INFINITY,
+                            t_empty,
+                            rate_m_h: r_rate,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        // Terminal (leaf or non-splitting) pool phase.
         for &(z, gi) in &cells {
-            if z < w0 - 1e-12 {
+            if z < w_start - 1e-12 {
                 if rate_m_h <= 0.0 {
                     drain_data[gi] = f64::INFINITY;
                 } else {
-                    let t_dry = ((w0 - z) / rate_m_h).max(0.0);
+                    let t_dry = t_start + ((w_start - z) / rate_m_h).max(0.0);
                     drain_data[gi] = if t_dry <= max_t + 1e-12 {
                         t_dry.min(max_t)
                     } else {
@@ -3893,56 +4389,128 @@ pub fn simulate_post_storm_recession(
                 }
             }
         }
-
         let t_empty = if rate_m_h > 0.0 {
-            ((w0 - elevs[0]) / rate_m_h).max(0.0)
+            t_start + ((w_start - elevs[0]) / rate_m_h).max(0.0)
         } else {
             f64::INFINITY
         };
-
-        let v_rem = if rate_m_h <= 0.0 {
-            v0
-        } else {
-            let w_end = w0 - rate_m_h * max_t;
-            let (vr, _) = hypso_state_at_wse(&elevs, &pref_v, cell_area, w_end);
-            vr.min(v0)
-        };
-        if v_rem <= 1e-12 {
-            drained_basin_count += 1;
-            total_drained_m3 += v0;
-        } else {
-            remaining_volume_m3 += v_rem;
-            total_drained_m3 += (v0 - v_rem).max(0.0);
-        }
-
-        wet_basins.push(WetBasinRecession {
+        phases.push(RecessionPhase {
             elevs,
             pref_v,
-            v0,
-            w0,
+            v_start,
+            w_start,
+            t_start,
+            t_split: f64::INFINITY,
             t_empty,
+            rate_m_h,
         });
     }
 
+    for b in &fsm.basins {
+        if b.merge_time_h.is_some() {
+            continue;
+        }
+        let v0 = b.final_volume_m3.min(b.capacity_m3);
+        if !v0.is_finite() || v0 <= 1e-12 {
+            continue;
+        }
+        let cells = collect_subtree_cells(b.dep_id);
+        if cells.is_empty() {
+            continue;
+        }
+        let (elevs, pref_v) = build_hypso_curve(&cells);
+        let pos = pref_v.partition_point(|&v| v <= v0).saturating_sub(1);
+        let extra = (v0 - pref_v[pos]).max(0.0);
+        let w0 = elevs[pos] + extra / (((pos + 1) as f64) * cell_area);
+
+        initial_total_vol += v0;
+        let phase_start = phases.len();
+        build_pool_phases(
+            b.dep_id,
+            0.0,
+            w0,
+            Some(v0),
+            max_t,
+            cell_area,
+            zdata,
+            z_nd,
+            &dep_by_id,
+            &children_map,
+            &merged_in_storm,
+            &pixels_by_id,
+            &collect_subtree_cells,
+            &build_hypso_curve,
+            &avg_rate_m_h,
+            &mut drain_data,
+            &mut phases,
+        );
+        // Count this top-level wet basin as drained if every terminal phase spawned from it is
+        // empty by `max_t`.
+        let all_drained = phases[phase_start..]
+            .iter()
+            .filter(|p| !p.t_split.is_finite())
+            .all(|p| p.t_empty <= max_t + 1e-12);
+        if all_drained {
+            drained_basin_count += 1;
+        }
+    }
+
+    let eval_phase_at = |p: &RecessionPhase, t: f64| -> Option<(f64, usize)> {
+        if t < p.t_start - 1e-12 {
+            return None;
+        }
+        if p.t_split.is_finite() && t >= p.t_split - 1e-12 {
+            return None;
+        }
+        let dt = (t - p.t_start).max(0.0);
+        let (vol, cnt) = if p.rate_m_h <= 0.0 {
+            let cnt = p.elevs.partition_point(|&z| z < p.w_start - 1e-12);
+            (p.v_start, cnt)
+        } else {
+            let w_cur = p.w_start - p.rate_m_h * dt;
+            let (v, c) = hypso_state_at_wse(&p.elevs, &p.pref_v, cell_area, w_cur);
+            (v.min(p.v_start), c)
+        };
+        Some((vol, cnt))
+    };
+
+    let mut remaining_volume_m3 = 0.0f64;
+    for p in &phases {
+        if let Some((vol, _)) = eval_phase_at(p, max_t)
+            && vol > 1e-12
+        {
+            remaining_volume_m3 += vol;
+        }
+    }
+    remaining_volume_m3 = remaining_volume_m3.min(initial_total_vol);
+    let total_drained_m3 = (initial_total_vol - remaining_volume_m3).max(0.0);
+
     // Construct strictly increasing sample timestamps combining a uniform grid across
-    // `[0, t_horizon]` with exact basin drain-completion timestamps.
-    let t_horizon = if wet_basins.is_empty() {
+    // `[0, t_horizon]` with exact pool-split and basin drain-completion timestamps.
+    let t_horizon = if phases.is_empty() {
         0.0
     } else {
-        let max_empty = wet_basins.iter().map(|b| b.t_empty).fold(0.0f64, f64::max);
+        let max_empty = phases
+            .iter()
+            .filter(|p| !p.t_split.is_finite())
+            .map(|p| p.t_empty)
+            .fold(0.0f64, f64::max);
         max_empty.min(max_t)
     };
 
-    let mut sample_times: Vec<f64> = Vec::with_capacity(wet_basins.len() + 32);
+    let mut sample_times: Vec<f64> = Vec::with_capacity(phases.len() * 2 + 32);
     sample_times.push(0.0);
     if t_horizon > 0.0 {
         const NUM_UNIFORM_STEPS: usize = 24;
         for step in 1..=NUM_UNIFORM_STEPS {
             sample_times.push(t_horizon * (step as f64 / NUM_UNIFORM_STEPS as f64));
         }
-        for b in &wet_basins {
-            if b.t_empty.is_finite() && b.t_empty > 0.0 && b.t_empty <= max_t {
-                sample_times.push(b.t_empty);
+        for p in &phases {
+            if p.t_split.is_finite() && p.t_split > 0.0 && p.t_split <= max_t {
+                sample_times.push(p.t_split);
+            }
+            if p.t_empty.is_finite() && p.t_empty > 0.0 && p.t_empty <= max_t {
+                sample_times.push(p.t_empty);
             }
         }
     }
@@ -3962,16 +4530,10 @@ pub fn simulate_post_storm_recession(
         let mut stored_vol_m3 = 0.0f64;
         let mut wet_cells = 0usize;
         let mut wet_basin_count = 0usize;
-        for b in &wet_basins {
-            let (vol, cnt) = if rate_m_h <= 0.0 {
-                let cnt = b.elevs.partition_point(|&z| z < b.w0 - 1e-12);
-                (b.v0, cnt)
-            } else {
-                let w_cur = b.w0 - rate_m_h * t;
-                let (v, c) = hypso_state_at_wse(&b.elevs, &b.pref_v, cell_area, w_cur);
-                (v.min(b.v0), c)
-            };
-            if vol > 1e-12 {
+        for p in &phases {
+            if let Some((vol, cnt)) = eval_phase_at(p, t)
+                && vol > 1e-12
+            {
                 stored_vol_m3 += vol;
                 wet_cells += cnt;
                 wet_basin_count += 1;

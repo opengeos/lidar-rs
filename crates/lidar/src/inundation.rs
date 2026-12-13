@@ -40,7 +40,7 @@ use crate::fsm::{
     FsmBasinSummary, FsmForcing, FsmHazardRasters, FsmHydrographPoint, FsmMassBalance,
     OutletSearchScratch, RecessionOptions, RecessionResult, RoutingMode,
     compute_fsm_hazard_rasters, simulate_fill_spill_merge_in_memory,
-    simulate_fill_spill_merge_with_forcing_and_flowdirs_and_control, simulate_post_storm_recession,
+    simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree, simulate_post_storm_recession,
     write_fsm_basins_csv, write_fsm_hydrograph_csv,
 };
 #[cfg(feature = "serde")]
@@ -3218,34 +3218,36 @@ pub fn run_full_pipeline_in_memory_with_control(
         Some("Delineating nested depression hierarchy".into()),
     );
     let sub_cancel = control.cancel_only();
-    let (depressions, precomputed_rating_curves) = match options.delineation_method {
-        DelineationMethod::LevelSet => (
-            delineate_depressions_in_memory_with_control(
-                &sinks.sink,
-                sim_opts.min_size,
-                sim_opts.min_depth,
-                sim_opts.interval,
-                &sub_cancel,
-            )?,
-            None,
-        ),
-        DelineationMethod::MergeTree => {
-            let mt_opts = MergeTreeOptions {
-                min_size: sim_opts.min_size,
-                min_depth: sim_opts.min_depth,
-                topology: Topology::D8,
-                dem_is_refined: true,
-                max_rating_curve_points: None,
-            };
-            let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
-                &sinks.sink,
-                &sinks.dem_refined,
-                &mt_opts,
-                &sub_cancel,
-            )?;
-            (mt.depressions, Some(mt.rating_curves))
-        }
-    };
+    let (depressions, precomputed_rating_curves, merge_tree_nodes) =
+        match options.delineation_method {
+            DelineationMethod::LevelSet => (
+                delineate_depressions_in_memory_with_control(
+                    &sinks.sink,
+                    sim_opts.min_size,
+                    sim_opts.min_depth,
+                    sim_opts.interval,
+                    &sub_cancel,
+                )?,
+                None,
+                None,
+            ),
+            DelineationMethod::MergeTree => {
+                let mt_opts = MergeTreeOptions {
+                    min_size: sim_opts.min_size,
+                    min_depth: sim_opts.min_depth,
+                    topology: Topology::D8,
+                    dem_is_refined: true,
+                    max_rating_curve_points: None,
+                };
+                let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
+                    &sinks.sink,
+                    &sinks.dem_refined,
+                    &mt_opts,
+                    &sub_cancel,
+                )?;
+                (mt.depressions, Some(mt.rating_curves), Some(mt.nodes))
+            }
+        };
     control.check_cancelled()?;
 
     control.report(
@@ -3325,13 +3327,14 @@ pub fn run_full_pipeline_in_memory_with_control(
                 green_ampt: options.green_ampt,
                 ..Default::default()
             };
-            let fsm = simulate_fill_spill_merge_with_forcing_and_flowdirs_and_control(
+            let fsm = simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree(
                 &sinks.dem_refined,
                 &sinks.sink,
                 &depressions,
                 sim_opts,
                 &fsm_forcing,
                 &flowdirs,
+                merge_tree_nodes.as_deref(),
                 &sub_cancel,
             )?;
             let hazard = if options.compute_fsm_hazard {
@@ -3749,34 +3752,36 @@ pub fn run_pipeline_with_control(
         Some("Delineating nested depression hierarchy".into()),
     );
     let sub_cancel = control.cancel_only();
-    let (depressions, precomputed_rating_curves) = match options.delineation_method {
-        DelineationMethod::LevelSet => (
-            delineate_depressions_in_memory_with_control(
-                &sinks.sink,
-                sim_opts.min_size,
-                sim_opts.min_depth,
-                sim_opts.interval,
-                &sub_cancel,
-            )?,
-            None,
-        ),
-        DelineationMethod::MergeTree => {
-            let mt_opts = MergeTreeOptions {
-                min_size: sim_opts.min_size,
-                min_depth: sim_opts.min_depth,
-                topology: Topology::D8,
-                dem_is_refined: true,
-                max_rating_curve_points: if options.export_graph { None } else { Some(0) },
-            };
-            let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
-                &sinks.sink,
-                &sinks.dem_refined,
-                &mt_opts,
-                &sub_cancel,
-            )?;
-            (mt.depressions, Some(mt.rating_curves))
-        }
-    };
+    let (depressions, precomputed_rating_curves, merge_tree_nodes) =
+        match options.delineation_method {
+            DelineationMethod::LevelSet => (
+                delineate_depressions_in_memory_with_control(
+                    &sinks.sink,
+                    sim_opts.min_size,
+                    sim_opts.min_depth,
+                    sim_opts.interval,
+                    &sub_cancel,
+                )?,
+                None,
+                None,
+            ),
+            DelineationMethod::MergeTree => {
+                let mt_opts = MergeTreeOptions {
+                    min_size: sim_opts.min_size,
+                    min_depth: sim_opts.min_depth,
+                    topology: Topology::D8,
+                    dem_is_refined: true,
+                    max_rating_curve_points: if options.export_graph { None } else { Some(0) },
+                };
+                let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
+                    &sinks.sink,
+                    &sinks.dem_refined,
+                    &mt_opts,
+                    &sub_cancel,
+                )?;
+                (mt.depressions, Some(mt.rating_curves), Some(mt.nodes))
+            }
+        };
 
     control.check_cancelled()?;
     control.report(
@@ -3865,15 +3870,16 @@ pub fn run_pipeline_with_control(
                 let fsm_forcing = FsmForcing {
                     base: forcing,
                     green_ampt: options.green_ampt,
-                    green_ampt_substep_h: None,
+                    ..Default::default()
                 };
-                let fsm = simulate_fill_spill_merge_with_forcing_and_flowdirs_and_control(
+                let fsm = simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree(
                     &sinks.dem_refined,
                     &sinks.sink,
                     &depressions,
                     sim_opts,
                     &fsm_forcing,
                     &flowdirs,
+                    merge_tree_nodes.as_deref(),
                     &sub_cancel,
                 )?;
                 control.check_cancelled()?;

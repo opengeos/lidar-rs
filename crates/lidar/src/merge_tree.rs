@@ -21,6 +21,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
+use std::path::Path;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -1710,6 +1711,82 @@ pub fn delineate_depressions_merge_tree_with_dem_in_memory_with_control(
     control: &ExecutionControl,
 ) -> Result<MergeTreeResult> {
     delineate_merge_tree_impl(sink, Some(dem), options, control)
+}
+
+/// Exports exact merge-tree pour points (saddle cells) as a Point vector layer
+/// (`"pour_points"`) to GeoPackage (`.gpkg`), GeoJSON (`.geojson`), FlatGeobuf (`.fgb`),
+/// GeoParquet (`.parquet`), or Shapefile (`.shp`).
+pub fn write_pour_points_vector(
+    nodes: &[MergeTreeNode],
+    projection: &str,
+    out_path: impl AsRef<Path>,
+) -> Result<()> {
+    let out_path = out_path.as_ref();
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let out_str = out_path
+        .to_str()
+        .ok_or_else(|| Error::InvalidArgument(format!("non-UTF-8 path: {}", out_path.display())))?;
+
+    let mut layer = terrio::Layer::new("pour_points").with_geom_type(terrio::GeometryType::Point);
+    if !projection.trim().is_empty()
+        && let Ok(srs) = terrio::crs::SpatialRef::parse(projection)
+        && !srs.is_unknown()
+    {
+        srs.apply_to_layer(&mut layer);
+    }
+    for (name, ftype) in [
+        ("id", terrio::FieldType::Integer),
+        ("parent_id", terrio::FieldType::Integer),
+        ("level", terrio::FieldType::Integer),
+        ("region_id", terrio::FieldType::Integer),
+        ("min_elev", terrio::FieldType::Float),
+        ("saddle_elev", terrio::FieldType::Float),
+        ("max_depth", terrio::FieldType::Float),
+        ("avg_depth", terrio::FieldType::Float),
+        ("area", terrio::FieldType::Float),
+        ("volume", terrio::FieldType::Float),
+        ("count", terrio::FieldType::Integer),
+        ("is_leaf", terrio::FieldType::Integer),
+        ("pour_row", terrio::FieldType::Integer),
+        ("pour_col", terrio::FieldType::Integer),
+    ] {
+        layer.add_field(terrio::FieldDef::new(name, ftype));
+    }
+
+    for n in nodes {
+        if !n.pour_point_x.is_finite() || !n.pour_point_y.is_finite() {
+            continue;
+        }
+        let geom =
+            terrio::Geometry::Point(terrio::vector::Coord::xy(n.pour_point_x, n.pour_point_y));
+        layer.features.push(terrio::Feature {
+            fid: n.id as u64,
+            geometry: Some(geom),
+            attributes: vec![
+                terrio::FieldValue::Integer(n.id as i64),
+                terrio::FieldValue::Integer(n.parent_id as i64),
+                terrio::FieldValue::Integer(n.level as i64),
+                terrio::FieldValue::Integer(n.region_id as i64),
+                terrio::FieldValue::Float(n.min_elev),
+                terrio::FieldValue::Float(n.saddle_elev),
+                terrio::FieldValue::Float(n.max_depth),
+                terrio::FieldValue::Float(n.avg_depth),
+                terrio::FieldValue::Float(n.area),
+                terrio::FieldValue::Float(n.volume),
+                terrio::FieldValue::Integer(n.count as i64),
+                terrio::FieldValue::Integer(i64::from(n.is_leaf)),
+                terrio::FieldValue::Integer(n.pour_point_row as i64),
+                terrio::FieldValue::Integer(n.pour_point_col as i64),
+            ],
+        });
+    }
+
+    terrio::write_vector(&[layer], out_str, &terrio::VectorWriteOptions::default())?;
+    Ok(())
 }
 
 #[cfg(test)]

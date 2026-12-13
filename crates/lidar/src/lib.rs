@@ -113,15 +113,17 @@ pub use filtering::{
 };
 pub use fsm::{
     FsmBasinSummary, FsmForcing, FsmHazardRasters, FsmHydrographPoint, FsmMassBalance,
-    FsmSimulationResult, RecessionCurvePoint, RecessionOptions, RecessionResult, RoutingMode,
-    SpillAttenuationOptions, attenuate_fsm_hydrograph, attenuate_fsm_hydrograph_with_options,
-    compute_fsm_hazard_rasters, estimate_mean_travel_time_h, fsm_basins_to_csv_string,
-    fsm_hydrograph_to_csv_string, integrate_fsm_hydrograph_m3, simulate_fill_spill_merge_in_memory,
-    simulate_fill_spill_merge_in_memory_with_control,
+    FsmSimulationResult, RecessionCurvePoint, RecessionForcing, RecessionOptions, RecessionResult,
+    RoutingMode, SpatialGreenAmpt, SpillAttenuationOptions, attenuate_fsm_hydrograph,
+    attenuate_fsm_hydrograph_with_options, compute_fsm_hazard_rasters, estimate_mean_travel_time_h,
+    fsm_basins_to_csv_string, fsm_hydrograph_to_csv_string, integrate_fsm_hydrograph_m3,
+    simulate_fill_spill_merge_in_memory, simulate_fill_spill_merge_in_memory_with_control,
     simulate_fill_spill_merge_with_green_ampt_in_memory,
     simulate_fill_spill_merge_with_green_ampt_in_memory_with_control,
-    simulate_post_storm_recession, write_fsm_basins_csv, write_fsm_hazard_rasters,
-    write_fsm_hydrograph_csv,
+    simulate_fill_spill_merge_with_merge_tree_in_memory,
+    simulate_fill_spill_merge_with_merge_tree_in_memory_with_control,
+    simulate_post_storm_recession, simulate_post_storm_recession_with_forcing,
+    write_fsm_basins_csv, write_fsm_hazard_rasters, write_fsm_hydrograph_csv,
 };
 #[cfg(feature = "serde")]
 pub use graph::write_connectivity_graph_json;
@@ -155,7 +157,7 @@ pub use merge_tree::{
     MergeTreeNode, MergeTreeOptions, MergeTreeResult, delineate_depressions_merge_tree_in_memory,
     delineate_depressions_merge_tree_in_memory_with_control,
     delineate_depressions_merge_tree_with_dem_in_memory,
-    delineate_depressions_merge_tree_with_dem_in_memory_with_control,
+    delineate_depressions_merge_tree_with_dem_in_memory_with_control, write_pour_points_vector,
 };
 pub use mounts::{
     DelineateMountsResult, delineate_mounts, delineate_mounts_in_memory, flip_dem, flip_dem_file,
