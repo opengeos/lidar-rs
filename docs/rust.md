@@ -4,7 +4,7 @@ Add `lidar` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lidar = "0.6"
+lidar = "0.7"
 ```
 
 ## Cargo Features
@@ -24,7 +24,7 @@ For minimal WASM or embedded builds without threads or point-cloud support:
 
 ```toml
 [dependencies]
-lidar = { version = "0.6", default-features = false, features = ["serde"] }
+lidar = { version = "0.7", default-features = false, features = ["serde"] }
 ```
 
 ## Module Map
@@ -45,7 +45,7 @@ lidar = { version = "0.6", default-features = false, features = ["serde"] }
 | `fsm` | `RoutingMode`, `simulate_fill_spill_merge_in_memory`, `simulate_post_storm_recession`, `compute_fsm_hazard_rasters`, `attenuate_fsm_hydrograph_with_options`, `FsmSimulationResult`, `FsmBasinSummary`, `FsmMassBalance`, `fsm_basins_to_csv_string`, `write_fsm_basins_csv` |
 | `graph` | `compute_rating_curves`, `write_rating_curves_csv`, `build_connectivity_graph`, `write_connectivity_graph_json`, `write_connectivity_graphml`, `write_spill_paths_vector` |
 | `tiling` | `delineate_depressions_tiled`, `delineate_depressions_tiled_with_outputs`, `delineate_depressions_tiled_with_control`, `TiledDelineationOptions`, `TiledOutputOptions`, `load_dem_f32` |
-| `progress` | `CancellationToken`, `ExecutionControl`, `ProgressEvent`, `ProgressStage` |
+| `progress` | `CancellationToken`, `ExecutionControl`, `FnProgress`, `ProgressCallback`, `ProgressEvent` |
 | `animation` | `animate_inundation`, `animate_inundation_to_bytes_with_spill_paths`, `export_inundation_frames_png`, `render_inundation_frame_png_bytes`, `AnimateInundationOptions` |
 | `pointcloud` | `read_lidar`, `read_lidar_windowed`, `read_lidar_in_polygon`, `write_lidar`, `convert_lidar`, `classify_ground`, `classify_ground_with_options`, `filter_outliers_ror`, `filter_outliers_elm`, `filter_outliers_statistical`, `normalize_hag`, `GroundFilterMethod`, `parse_return_kind`, `lidar_to_dsm`, `lidar_to_dtm`, `lidar_to_chm`, `lidar_to_chm_pit_free`, `points_to_dsm`, `points_to_dtm`, `points_to_chm`, `points_to_chm_pit_free` |
 | `raster_ops` | `polygonize`, `mosaic`, `reproject_image`, `resample`, `clip_image`, `image_to_cog`, `add_crs`, `join_csv_to_vector`, `csv_points_to_vector` |
@@ -126,6 +126,7 @@ fn main() -> lidar::Result<()> {
             },
             scalar_runoff_coeff: 1.0,
             stream_vector: None,
+            ..Default::default()
         },
     )?;
 

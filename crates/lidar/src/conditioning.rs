@@ -24,7 +24,6 @@ use terrio::{
 
 use crate::error::{Error, Result};
 use crate::raster_ops::ensure_no_path_collision;
-use crate::region::crs_metric_basis;
 use crate::slicing::InMemoryDepressions;
 
 /// Breaching mode for [`breach_depressions`].
@@ -419,7 +418,12 @@ fn carve_polyline(
                 }
                 let cur = dem.get(ncu, nru);
                 if cur.is_finite() && !cur.rd_eq(nd) && cur > target_z {
-                    dem.set(ncu, nru, target_z);
+                    let safe_z = if nd.is_finite() && target_z.rd_eq(nd) {
+                        target_z.next_down()
+                    } else {
+                        target_z
+                    };
+                    dem.set(ncu, nru, safe_z);
                     carved += 1;
                 }
             }
@@ -518,7 +522,12 @@ fn carve_point(dem: &mut Array2D<f64>, x: f64, y: f64, options: &BurnCulvertsOpt
                 }
                 let cur = dem.get(ncu, nru);
                 if cur.is_finite() && !cur.rd_eq(nd) && cur > z_interp {
-                    dem.set(ncu, nru, z_interp);
+                    let safe_z = if nd.is_finite() && z_interp.rd_eq(nd) {
+                        z_interp.next_down()
+                    } else {
+                        z_interp
+                    };
+                    dem.set(ncu, nru, safe_z);
                     carved += 1;
                 }
             }
@@ -1550,20 +1559,15 @@ pub fn classify_embankment_artifacts(
     let w = dem.width();
     let h = dem.height();
     let n = w * h;
-    if depressions.depression_id.width() != w || depressions.depression_id.height() != h {
-        return Err(Error::DimensionMismatch(format!(
-            "depression_id ({}x{}) does not match DEM ({w}x{h})",
-            depressions.depression_id.width(),
-            depressions.depression_id.height()
-        )));
-    }
+    crate::inundation::validate_grid_alignment(dem, &depressions.depression_id, "depression_id")?;
     if n == 0 || depressions.depressions.is_empty() {
         return Ok(Vec::new());
     }
 
-    let (vx_m, vy_m, scale) = crs_metric_basis(&dem.projection, &dem.geotransform, w, h);
-    let dx_m = scale.cell_width_m.max(1e-6);
-    let dy_m = scale.cell_height_m.max(1e-6);
+    let (vx_m, vy_m, rx_m, ry_m, cell_area_m2) =
+        crate::region::safe_crs_metric_basis(&dem.projection, &dem.geotransform, w, h);
+    let dx_m = rx_m.max(1e-6);
+    let dy_m = ry_m.max(1e-6);
     let min_cell_m = dx_m.min(dy_m);
 
     // Precompute exact affine-aware metric step lengths for all 8 D8 directions.
@@ -1644,7 +1648,7 @@ pub fn classify_embankment_artifacts(
             in_dep_stamp[idx] = stamp_gen;
         }
 
-        let area_m2 = dep_cells.len() as f64 * scale.cell_area_m2;
+        let area_m2 = dep_cells.len() as f64 * cell_area_m2;
         let depth_scale = dep.max_depth.max(0.1);
         let exit_thresh = dep.max_elev - options.min_exit_drop;
         let rim_floor_thresh = dep.max_elev - 0.1 * dep.max_depth;

@@ -58,6 +58,7 @@ jobs:
         run: |
           node --check docs/javascripts/playground.js
           node --check docs/javascripts/playground-worker.js
+          node --check docs/javascripts/gif-encoder.js
       - name: Lint and smoke-test installer scripts
         run: |
           sh -n docs/install.sh

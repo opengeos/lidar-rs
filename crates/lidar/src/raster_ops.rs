@@ -753,7 +753,12 @@ fn allocate_unique_field_name(
     is_shp: bool,
     used_names: &mut HashSet<String>,
 ) -> String {
-    let base_raw = raw_name.replace('-', "_");
+    let base_raw = raw_name.trim().replace('-', "_");
+    let base_raw = if base_raw.is_empty() {
+        "field".to_string()
+    } else {
+        base_raw
+    };
     let base = if is_shp && base_raw.len() > 10 {
         truncate_utf8_bytes(&base_raw, 10)
     } else {
@@ -979,6 +984,7 @@ pub fn csv_points_to_vector(
         let lat: f64 = row
             .get(lat_idx)
             .ok_or_else(|| Error::Parse(format!("missing latitude at row {}", fid + 1)))?
+            .trim()
             .parse()
             .map_err(|e| Error::Parse(format!("invalid latitude at row {}: {e}", fid + 1)))?;
         if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
@@ -990,6 +996,7 @@ pub fn csv_points_to_vector(
         let lon: f64 = row
             .get(lon_idx)
             .ok_or_else(|| Error::Parse(format!("missing longitude at row {}", fid + 1)))?
+            .trim()
             .parse()
             .map_err(|e| Error::Parse(format!("invalid longitude at row {}: {e}", fid + 1)))?;
         if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {

@@ -132,6 +132,7 @@ Non-finite and NoData CN cells propagate as NoData (`-9999.0`) in the output ras
                 },
                 scalar_runoff_coeff: 1.0,
                 stream_vector: None,
+                ..Default::default()
             },
         )?;
         println!("{}", &pipe.inundation_curve_csv[..pipe.inundation_curve_csv.len().min(300)]);

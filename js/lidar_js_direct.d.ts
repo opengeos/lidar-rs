@@ -309,6 +309,7 @@ export type SpillPathsFeatureCollection = GeoJsonFeatureCollection<
 
 /** Output container returned by {@link extractSinks}. Call `.free()` when done. */
 export class SinksOutput {
+  private constructor();
   free(): void;
   readonly width: number;
   readonly height: number;
@@ -374,6 +375,7 @@ export class MergeTreeOutput {
 
 /** Output container returned by {@link delineateDepressions} and {@link delineateMounts}. Call `.free()` when done. */
 export class DepressionsOutput {
+  private constructor();
   free(): void;
   readonly width: number;
   readonly height: number;
@@ -397,6 +399,7 @@ export class DepressionsOutput {
 
 /** Output container returned by {@link delineateCatchments}. Call `.free()` when done. */
 export class CatchmentsOutput {
+  private constructor();
   free(): void;
   recordsJson(): string;
   watershedTif(): Uint8Array;
@@ -405,6 +408,7 @@ export class CatchmentsOutput {
 
 /** Output container returned by {@link simulateInundation} and {@link simulateInundationAdvanced}. Call `.free()` when done. */
 export class InundationOutput {
+  private constructor();
   free(): void;
   readonly width: number;
   readonly height: number;
@@ -509,7 +513,7 @@ export function mfdFlowAccumulation(
 /** Computes the Topographic Wetness Index (`TWI = ln(a / tan(beta))`) from a DEM GeoTIFF buffer. */
 export function computeTwi(bytes: Uint8Array, filename: string): Uint8Array;
 
-/** Computes Height Above Nearest Drainage (HAND) using a D-infinity flow-accumulation threshold. */
+/** Computes Height Above Nearest Drainage (HAND) using a D8 flow-accumulation threshold. */
 export function computeHand(
   bytes: Uint8Array,
   filename: string,

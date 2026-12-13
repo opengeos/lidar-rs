@@ -111,6 +111,7 @@ Both `export_inundation_frames_png` and `animate_inundation` share the same pure
                 forcing: Default::default(),
                 scalar_runoff_coeff: 1.0,
                 stream_vector: None,
+                ..Default::default()
             },
         )?;
         let opts = AnimateInundationOptions {
