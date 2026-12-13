@@ -80,6 +80,7 @@ pub use conditioning::{
     EmbankmentArtifactCandidate, SynthesizeCulvertsOptions, breach_depressions,
     breach_depressions_file, breach_depressions_file_with_no_data, burn_culverts,
     burn_culverts_file, classify_embankment_artifacts, synthesize_culverts,
+    write_embankment_artifacts_csv,
 };
 pub use derivatives::{
     BurnStreamsOptions, burn_streams, burn_streams_file, compute_hand, compute_hand_from_threshold,
@@ -141,8 +142,9 @@ pub use inundation::{
     InundationStepSummary, RunPipelineOptions, RunPipelineResult, ScsStormType,
     SimulateInundationAdvancedOptions, SimulateInundationAdvancedResult, SimulateInundationOptions,
     SimulateInundationResult, SpillFlowPath, alternating_block_hyetograph, chicago_hyetograph,
-    compute_inundation_step_summaries, cumulative_runoff_mm, delineate_spill_flow_paths_in_memory,
-    format_inundation_curve_csv, green_ampt_hyetograph_losses, green_ampt_infiltration_rate_cm_h,
+    clip_hyetograph, compute_inundation_step_summaries, cumulative_runoff_mm,
+    delineate_spill_flow_paths_in_memory, format_inundation_curve_csv,
+    green_ampt_hyetograph_losses, green_ampt_infiltration_rate_cm_h, hyetograph_totals,
     load_hyetograph_csv, parse_hyetograph_csv, run_full_pipeline_in_memory,
     run_full_pipeline_in_memory_with_control, run_pipeline, run_pipeline_with_control,
     scale_forcing_by_rainfall_grid, scs_cn_incremental_hyetograph, scs_curve_number_runoff,
@@ -152,7 +154,7 @@ pub use inundation::{
     simulate_inundation_pipeline_in_memory, simulate_inundation_with_forcing_in_memory,
     simulate_inundation_with_weighted_catchment_in_memory,
     simulate_inundation_with_weighted_catchment_in_memory_with_control,
-    uniform_runoff_coeff_raster_for_cn, write_inundation_summary_csv,
+    uniform_runoff_coeff_raster_for_cn, validate_pipeline_options, write_inundation_summary_csv,
 };
 pub use merge_tree::{
     MergeTreeNode, MergeTreeOptions, MergeTreeResult, delineate_depressions_merge_tree_in_memory,

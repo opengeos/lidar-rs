@@ -3609,23 +3609,86 @@ pub fn run_pipeline(
     run_pipeline_with_control(in_dem, out_dir, options, &ExecutionControl::default())
 }
 
-/// Runs [`run_pipeline`] with progress reporting and cooperative cancellation via
-/// [`ExecutionControl`].
-///
-/// Reports progress across each pipeline stage (`load`, `filter`, `condition`,
-/// `extract_sinks`, `delineate`, `catchments`, `inundation`, `save_outputs`, `complete`)
-/// and checks `control.check_cancelled()` between stages so cancellation aborts cleanly
-/// with [`Error::Cancelled`].
-pub fn run_pipeline_with_control(
-    in_dem: impl AsRef<Path>,
-    out_dir: impl AsRef<Path>,
-    options: &RunPipelineOptions,
-    control: &ExecutionControl,
-) -> Result<RunPipelineResult> {
-    control.check_cancelled()?;
-    let in_dem = in_dem.as_ref();
-    let out_dir = out_dir.as_ref();
+fn validate_custom_hyetograph(custom: &[(f64, f64)]) -> Result<()> {
+    if custom.is_empty() {
+        return Err(Error::InvalidArgument(
+            "custom hyetograph must not be empty".into(),
+        ));
+    }
+    if custom.len() > MAX_SIMULATION_STEPS {
+        return Err(Error::InvalidArgument(format!(
+            "custom hyetograph length ({}) exceeds MAX_SIMULATION_STEPS ({MAX_SIMULATION_STEPS})",
+            custom.len()
+        )));
+    }
+    for (i, &(dt, intensity)) in custom.iter().enumerate() {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "custom hyetograph step {i} has invalid dt_h={dt} (must be finite and > 0)"
+            )));
+        }
+        if !intensity.is_finite() || intensity < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "custom hyetograph step {i} has invalid intensity_cm_h={intensity} (must be finite and >= 0)"
+            )));
+        }
+    }
+    Ok(())
+}
 
+/// Clip a hyetograph `[(dt_h, intensity_cm_h)]` to at most `max_duration_h` hours.
+///
+/// Preserves the full series unchanged when its total duration is already `<= max_duration_h`.
+pub fn clip_hyetograph(steps: &[(f64, f64)], max_duration_h: f64) -> Vec<(f64, f64)> {
+    if !max_duration_h.is_finite() || max_duration_h <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    let mut elapsed = 0.0;
+    for &(dt, intensity) in steps {
+        if !dt.is_finite() || dt <= 0.0 {
+            continue;
+        }
+        let rem = max_duration_h - elapsed;
+        if rem <= 1e-12 {
+            break;
+        }
+        let eff_dt = dt.min(rem);
+        out.push((eff_dt, intensity));
+        elapsed += eff_dt;
+    }
+    out
+}
+
+/// Validate [`RunPipelineOptions`] up front (kernel, min_size, breach, simulation step
+/// bounds, supplied hyetograph, Green-Ampt, post-FSM recession, and attenuation options) and
+/// return the number of simulation timesteps.
+pub fn validate_pipeline_options(options: &RunPipelineOptions) -> Result<usize> {
+    if options.kernel_size > 1 {
+        crate::filtering::validate_kernel_size(options.kernel_size)?;
+    }
+    if options.simulation.min_size == 0 {
+        return Err(Error::InvalidArgument("min_size must be >= 1".into()));
+    }
+    if let Some(ref b) = options.breach {
+        if let Some(md) = b.max_depth
+            && (!md.is_finite() || md <= 0.0)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "breach max_depth must be finite and > 0, got {md}"
+            )));
+        }
+        if let Some(ml) = b.max_length
+            && ml == 0
+        {
+            return Err(Error::InvalidArgument(
+                "breach max_length must be >= 1".into(),
+            ));
+        }
+    }
+    if let Some(ref hyeto) = options.hyetograph {
+        validate_custom_hyetograph(hyeto)?;
+    }
     let num_steps =
         validate_options_with_hyetograph(&options.simulation, options.hyetograph.is_some())?;
     if let Some(ga) = options.green_ampt {
@@ -3677,6 +3740,27 @@ pub fn run_pipeline_with_control(
         };
         crate::fsm::validate_attenuation_options(att, Some(storm_dur_h))?;
     }
+    Ok(num_steps)
+}
+
+/// Runs [`run_pipeline`] with progress reporting and cooperative cancellation via
+/// [`ExecutionControl`].
+///
+/// Reports progress across each pipeline stage (`load`, `filter`, `condition`,
+/// `extract_sinks`, `delineate`, `catchments`, `inundation`, `save_outputs`, `complete`)
+/// and checks `control.check_cancelled()` between stages so cancellation aborts cleanly
+/// with [`Error::Cancelled`].
+pub fn run_pipeline_with_control(
+    in_dem: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &RunPipelineOptions,
+    control: &ExecutionControl,
+) -> Result<RunPipelineResult> {
+    control.check_cancelled()?;
+    let in_dem = in_dem.as_ref();
+    let out_dir = out_dir.as_ref();
+
+    let num_steps = validate_pipeline_options(options)?;
     let sim_opts = &options.simulation;
 
     // Guard against output paths resolving to the input DEM before writing anything.
@@ -4252,6 +4336,7 @@ pub fn run_pipeline_with_control(
         )?;
     }
 
+    control.check_cancelled()?;
     control.report("complete", 1.0, Some("Pipeline complete".into()));
     Ok(result)
 }
@@ -4302,6 +4387,10 @@ pub struct SimulateInundationAdvancedOptions {
     pub dem_path: Option<PathBuf>,
     /// Optional SCS Type II design storm total precipitation in millimeters.
     pub scs_type2_mm: Option<f64>,
+    /// Optional custom time-varying rainfall hyetograph `Vec<(dt_h, intensity_cm_h)>`.
+    /// Mutually exclusive with `scs_type2_mm`. Steps extending beyond
+    /// `simulation.rain_duration_h` are clipped to `simulation.rain_duration_h`.
+    pub hyetograph: Option<Vec<(f64, f64)>>,
     /// Optional effective runoff coefficient (`0.0..=1.0`, scalar or aligned GeoTIFF).
     pub runoff_coeff: Option<ForcingInput>,
     /// Optional vertical infiltration loss rate (`cm/h`, `>= 0.0`, scalar or aligned GeoTIFF).
@@ -4513,6 +4602,41 @@ pub fn simulate_inundation(
     )
 }
 
+/// Compute the total storm duration (hours) and total precipitation (mm) of a hyetograph
+/// `[(dt_h, intensity_cm_h)]`, optionally clipped to `max_duration_h`.
+///
+/// Consistent with [`clip_hyetograph`], a `Some(cap)` that is non-finite or `<= 0.0` returns
+/// `(0.0, 0.0)`; pass `None` for the uncapped storm total.
+pub fn hyetograph_totals(steps: &[(f64, f64)], max_duration_h: Option<f64>) -> (f64, f64) {
+    let mut elapsed_h = 0.0;
+    let mut precip_mm = 0.0;
+    if let Some(limit) = max_duration_h
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return (0.0, 0.0);
+    }
+    for &(dt, intensity) in steps {
+        if !dt.is_finite() || dt <= 0.0 {
+            continue;
+        }
+        let eff_dt = match max_duration_h {
+            Some(limit) => {
+                let rem = limit - elapsed_h;
+                if rem <= 1e-12 {
+                    break;
+                }
+                dt.min(rem)
+            }
+            None => dt,
+        };
+        elapsed_h += eff_dt;
+        if intensity.is_finite() && intensity > 0.0 {
+            precip_mm += eff_dt * intensity * 10.0;
+        }
+    }
+    (elapsed_h, precip_mm)
+}
+
 /// Simulates surface inundation dynamics with optional dynamic Fill-Spill-Merge routing,
 /// SCS Type II design storm hyetograph, and spatially variable or uniform scalar forcing
 /// (runoff coefficient, infiltration, antecedent water depth).
@@ -4540,12 +4664,23 @@ pub fn simulate_inundation_advanced(
         }
         _ => {}
     }
+    if options.scs_type2_mm.is_some() && options.hyetograph.is_some() {
+        return Err(Error::InvalidArgument(
+            "cannot specify both scs_type2_mm and custom hyetograph".into(),
+        ));
+    }
     let sim_opts = &options.simulation;
-    let n_steps = validate_options_with_hyetograph(sim_opts, options.scs_type2_mm.is_some())?;
-    let hyetograph = options
-        .scs_type2_mm
-        .map(|mm| scs_type2_hyetograph(mm, sim_opts.rain_duration_h, sim_opts.time_step_h))
-        .transpose()?;
+    let has_hyeto = options.scs_type2_mm.is_some() || options.hyetograph.is_some();
+    let n_steps = validate_options_with_hyetograph(sim_opts, has_hyeto)?;
+    let hyetograph = if let Some(ref custom) = options.hyetograph {
+        validate_custom_hyetograph(custom)?;
+        Some(clip_hyetograph(custom, sim_opts.rain_duration_h))
+    } else {
+        options
+            .scs_type2_mm
+            .map(|mm| scs_type2_hyetograph(mm, sim_opts.rain_duration_h, sim_opts.time_step_h))
+            .transpose()?
+    };
 
     let in_sink = in_sink.as_ref();
     let in_catchment = in_catchment.as_ref();
@@ -5300,5 +5435,77 @@ mod tests {
         assert!(scs_curve_number_runoff_scalar(0.0, 100.0, 0.2).is_err());
         assert!(scs_curve_number_runoff_scalar(101.0, 100.0, 0.2).is_err());
         assert!(scs_curve_number_runoff_with_ia(&cn, 100.0, -0.1).is_err());
+    }
+
+    #[test]
+    fn hyetograph_totals_and_advanced_custom_hyetograph_validation() {
+        let steps = [(1.0, 2.0), (2.0, 5.0), (3.0, 1.0)];
+        let (dur, mm) = hyetograph_totals(&steps, None);
+        assert!((dur - 6.0).abs() < 1e-12);
+        assert!((mm - (20.0 + 100.0 + 30.0)).abs() < 1e-12);
+
+        // Clipping mid-step at 2.0 h integrates step 1 (20 mm) + half of step 2 (50 mm).
+        let (cdur, cmm) = hyetograph_totals(&steps, Some(2.0));
+        assert!((cdur - 2.0).abs() < 1e-12);
+        assert!((cmm - 70.0).abs() < 1e-12);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy = tmp.path().join("missing.tif");
+        let base_sim = SimulateInundationOptions::default();
+
+        // Empty custom hyetograph rejected with InvalidArgument before I/O.
+        let err = simulate_inundation_advanced(
+            &dummy,
+            &dummy,
+            tmp.path(),
+            &SimulateInundationAdvancedOptions {
+                simulation: base_sim.clone(),
+                hyetograph: Some(vec![]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(err, Err(Error::InvalidArgument(ref m)) if m.contains("must not be empty")),
+            "expected InvalidArgument(must not be empty), got: {err:?}"
+        );
+
+        // Non-positive dt or negative intensity rejected with InvalidArgument before I/O.
+        for (bad, expected) in [
+            (vec![(0.0, 2.0)], "invalid dt_h"),
+            (vec![(1.0, -1.0)], "invalid intensity_cm_h"),
+            (vec![(f64::NAN, 2.0)], "invalid dt_h"),
+        ] {
+            let err = simulate_inundation_advanced(
+                &dummy,
+                &dummy,
+                tmp.path(),
+                &SimulateInundationAdvancedOptions {
+                    simulation: base_sim.clone(),
+                    hyetograph: Some(bad),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                matches!(err, Err(Error::InvalidArgument(ref m)) if m.contains(expected)),
+                "expected InvalidArgument({expected}), got: {err:?}"
+            );
+        }
+
+        // Excess length > MAX_SIMULATION_STEPS rejected with InvalidArgument before I/O.
+        let too_long = vec![(0.01, 1.0); MAX_SIMULATION_STEPS + 1];
+        let err = simulate_inundation_advanced(
+            &dummy,
+            &dummy,
+            tmp.path(),
+            &SimulateInundationAdvancedOptions {
+                simulation: base_sim,
+                hyetograph: Some(too_long),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(err, Err(Error::InvalidArgument(ref m)) if m.contains("MAX_SIMULATION_STEPS")),
+            "expected InvalidArgument(MAX_SIMULATION_STEPS), got: {err:?}"
+        );
     }
 }

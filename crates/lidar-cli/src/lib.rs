@@ -2,61 +2,31 @@
 //! nested surface depression and mount delineation, and geospatial utilities
 //! in pure Rust (powered by `terrio` and `richdem`).
 
+#[cfg(feature = "download")]
+mod cmd_federal;
+mod cmd_filters;
+mod cmd_hydrology;
+mod cmd_pointcloud;
+mod cmd_raster_ops;
+mod config;
+mod helpers;
 mod mcp;
 mod usage;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Instant;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use lidar::pointcloud::{
-    CsfOptions, GridMethod, GridStat, GroundClassifyOptions, GroundFilterMethod, LidarToDsmOptions,
-    LidarToDtmOptions, PitFreeChmOptions, PmfOptions, PointWriteOptions, ReturnKind, SmrfOptions,
-    TiledPointCloudOptions, classify_ground_with_options, convert_lidar, filter_outliers_ror,
-    filter_outliers_statistical, lidar_to_chm, lidar_to_chm_pit_free,
-    lidar_to_chm_tiled_with_control, lidar_to_dsm, lidar_to_dtm, lidar_to_dtm_tiled_with_control,
-    read_lidar, write_lidar,
+    CsfOptions, GroundFilterMethod, LidarToDtmOptions, PmfOptions, SmrfOptions,
 };
-use lidar::{
-    AnimateInundationOptions, BreachMode, BreachOptions, BurnCulvertsOptions, BurnStreamsOptions,
-    CatchmentHierarchyOptions, DelineateCatchmentsOptions, DelineateFlowPathsOptions,
-    DelineateOptions, DelineationMethod, ExecutionControl, ExtractSinksOptions,
-    FeaturePreservingOptions, ForcingInput, GreenAmptParams, HillshadeOptions,
-    InMemoryFullPipelineOptions, MergeTreeOptions, RasterOutputOptions, RatingCurvesFromDemOptions,
-    RecessionOptions, RoutingMode, RunPipelineOptions, SimulateInundationAdvancedOptions,
-    SimulateInundationOptions, SpillAttenuationOptions, SynthesizeCulvertsOptions,
-    TiledDelineationOptions, TiledOutputOptions, Topology, add_crs, animate_inundation,
-    bilateral_filter_file, breach_depressions_file, burn_culverts_file, burn_streams_file,
-    clip_image_with_options, compute_hand, compute_hand_from_threshold,
-    compute_rating_curves_from_dem, compute_twi, connectivity_graph_to_graphml_string,
-    csv_points_to_vector, delineate_catchment_hierarchy, delineate_catchments,
-    delineate_depressions, delineate_depressions_merge_tree_in_memory_with_control,
-    delineate_depressions_merge_tree_with_dem_in_memory_with_control,
-    delineate_depressions_tiled_with_control, delineate_flow_paths, delineate_mounts,
-    dinf_flow_accumulation, dinf_flow_direction, export_inundation_frames_png, extract_sinks,
-    feature_preserving_smoothing_file, flip_dem_file, gaussian_filter_file, image_to_cog,
-    join_csv_to_vector, load_dem_for_preview, load_raster, mean_filter_file, median_filter_file,
-    mfd_flow_accumulation, mosaic_with_options, parse_resampling, polygonize,
-    rating_curves_to_csv_string, render_dem_preview_png_bytes, render_inundation_frame_png_bytes,
-    reproject_image_with_options, resample_with_options, run_full_pipeline_in_memory_with_control,
-    run_pipeline_with_control, save_raster, scs_curve_number_runoff,
-    scs_curve_number_runoff_scalar, scs_curve_number_runoff_with_ia, scs_type2_hyetograph,
-    simulate_inundation, simulate_inundation_advanced, synthesize_culverts,
-    uniform_runoff_coeff_raster_for_cn, write_connectivity_graph_edges_csv,
-    write_connectivity_graph_json, write_connectivity_graphml, write_depressions_csv,
-    write_rating_curves_csv,
-};
-#[cfg(feature = "download")]
-use lidar::{
-    Bbox, DemProduct, DownloadOptions, FederalBundleOptions, Region, WbdLevel,
-    download_federal_data, fetch_noaa_atlas14, parse_dataset_list, query_3dep_products,
-};
-use richdem::DemNum;
-use serde::Deserialize;
-use serde_json::json;
+use lidar::{BreachMode, DelineationMethod, RoutingMode, Topology};
+
+use crate::helpers::Verbosity;
+#[cfg(test)]
+use crate::helpers::{parse_return_kinds, parse_u8_list};
 
 #[derive(Parser)]
 #[command(
@@ -75,12 +45,15 @@ pub(crate) struct Cli {
     /// Suppress informational human-readable output on stdout (errors and --json output still print)
     #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
     quiet: bool,
+    /// Optional cooperative wall-clock limit in seconds for long-running workflows (pipeline, merge-tree, tiled-depressions, classify-artifacts, connectivity-graph, tiled lidar-to-dtm/chm; no-op on other commands)
+    #[arg(long = "max-runtime-secs", global = true, value_name = "SECONDS")]
+    max_runtime_secs: Option<f64>,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum CliTopology {
+pub(crate) enum CliTopology {
     D8,
     D4,
 }
@@ -95,7 +68,7 @@ impl From<CliTopology> for Topology {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum CliBreachMode {
+pub(crate) enum CliBreachMode {
     Complete,
     Selective,
     Constrained,
@@ -112,7 +85,7 @@ impl From<CliBreachMode> for BreachMode {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum CliRoutingMode {
+pub(crate) enum CliRoutingMode {
     Static,
     Fsm,
 }
@@ -127,7 +100,7 @@ impl From<CliRoutingMode> for RoutingMode {
 }
 
 #[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
-enum CliDelineationMethod {
+pub(crate) enum CliDelineationMethod {
     LevelSet,
     MergeTree,
 }
@@ -142,7 +115,7 @@ impl From<CliDelineationMethod> for DelineationMethod {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum CliGroundMethod {
+pub(crate) enum CliGroundMethod {
     Preclassified,
     Csf,
     Pmf,
@@ -161,7 +134,7 @@ impl From<CliGroundMethod> for GroundFilterMethod {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum CliClassifyGroundMethod {
+pub(crate) enum CliClassifyGroundMethod {
     Csf,
     Pmf,
     Smrf,
@@ -187,43 +160,16 @@ impl From<CliClassifyGroundMethod> for GroundFilterMethod {
     }
 }
 
-const DEFAULT_GROUND_CLASS: u8 = 2;
-const DEFAULT_KERNEL_SIZE: usize = 3;
-const DEFAULT_MIN_SIZE: usize = 1000;
-const DEFAULT_MIN_DEPTH: f64 = 0.3;
-const DEFAULT_INTERVAL: f64 = 0.3;
-const DEFAULT_RAIN_INTENSITY_CM_H: f64 = 5.0;
-const DEFAULT_TIME_STEP_H: f64 = 1.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verbosity {
-    Quiet,
-    Normal,
-    Verbose,
-}
-
-impl Verbosity {
-    fn from_flags(verbose: bool, quiet: bool) -> Self {
-        if verbose {
-            Self::Verbose
-        } else if quiet {
-            Self::Quiet
-        } else {
-            Self::Normal
-        }
-    }
-
-    fn is_verbose(self) -> bool {
-        self == Self::Verbose
-    }
-
-    fn is_quiet(self) -> bool {
-        self == Self::Quiet
-    }
-}
+pub(crate) const DEFAULT_GROUND_CLASS: u8 = 2;
+pub(crate) const DEFAULT_KERNEL_SIZE: usize = 3;
+pub(crate) const DEFAULT_MIN_SIZE: usize = 1000;
+pub(crate) const DEFAULT_MIN_DEPTH: f64 = 0.3;
+pub(crate) const DEFAULT_INTERVAL: f64 = 0.3;
+pub(crate) const DEFAULT_RAIN_INTENSITY_CM_H: f64 = 5.0;
+pub(crate) const DEFAULT_TIME_STEP_H: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum CliGraphFormat {
+pub(crate) enum CliGraphFormat {
     Json,
     Graphml,
     Csv,
@@ -255,7 +201,7 @@ impl CliGraphFormat {
 /// Shared tunable CSF, PMF, SMRF, and ROR parameters exposed on ground classification,
 /// DTM, and CHM subcommands.
 #[derive(Args, Clone, Debug)]
-struct GroundFilterArgs {
+pub(crate) struct GroundFilterArgs {
     /// CSF cloth resolution (particle spacing in CRS units, default 1.0)
     #[arg(long)]
     cloth_resolution: Option<f64>,
@@ -408,223 +354,8 @@ impl GroundFilterArgs {
     }
 }
 
-/// Configuration file schema for `lidar pipeline --config <run.toml|run.json>`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PipelineConfig {
-    input: Option<PathBuf>,
-    out_dir: Option<PathBuf>,
-    kernel: Option<usize>,
-    min_size: Option<usize>,
-    min_depth: Option<f64>,
-    interval: Option<f64>,
-    delineation_method: Option<String>,
-    rain_intensity: Option<f64>,
-    duration: Option<f64>,
-    time_step: Option<f64>,
-    breach_mode: Option<String>,
-    breach_max_depth: Option<f64>,
-    breach_max_length: Option<u32>,
-    breach_fill_remaining: Option<bool>,
-    culverts: Option<PathBuf>,
-    runoff_coeff: Option<PathBuf>,
-    curve_number: Option<PathBuf>,
-    cn: Option<f64>,
-    infiltration: Option<PathBuf>,
-    antecedent_depth: Option<PathBuf>,
-    scs_type2_mm: Option<f64>,
-    routing: Option<String>,
-    green_ampt_ks: Option<f64>,
-    green_ampt_psi: Option<f64>,
-    green_ampt_dtheta: Option<f64>,
-    hazard_dir: Option<PathBuf>,
-    recession_et_cm_h: Option<f64>,
-    recession_seepage_cm_h: Option<f64>,
-    recession_max_h: Option<f64>,
-    attenuate_travel_time_h: Option<f64>,
-    attenuate_dt_h: Option<f64>,
-    attenuate_reservoirs: Option<usize>,
-    streams: Option<PathBuf>,
-    use_f32: Option<bool>,
-    no_rasters: Option<bool>,
-    no_vectors: Option<bool>,
-    no_graph: Option<bool>,
-    compress: Option<bool>,
-}
-
-fn load_pipeline_config(path: &Path) -> lidar::Result<PipelineConfig> {
-    let raw = std::fs::read_to_string(path)?;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let is_json = match ext.as_deref() {
-        Some("json") => true,
-        Some("toml") => false,
-        _ => raw.trim_start().starts_with('{'),
-    };
-    if is_json {
-        serde_json::from_str::<PipelineConfig>(&raw).map_err(|e| {
-            lidar::Error::Parse(format!(
-                "invalid JSON pipeline config '{}': {e}",
-                path.display()
-            ))
-        })
-    } else {
-        toml::from_str::<PipelineConfig>(&raw).map_err(|e| {
-            lidar::Error::Parse(format!(
-                "invalid TOML pipeline config '{}': {e}",
-                path.display()
-            ))
-        })
-    }
-}
-
-fn parse_breach_mode_str(s: &str) -> lidar::Result<CliBreachMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "complete" => Ok(CliBreachMode::Complete),
-        "selective" => Ok(CliBreachMode::Selective),
-        "constrained" => Ok(CliBreachMode::Constrained),
-        other => Err(lidar::Error::InvalidArgument(format!(
-            "invalid breach_mode '{other}'; expected complete, selective, or constrained"
-        ))),
-    }
-}
-
-fn parse_routing_mode_str(s: &str) -> lidar::Result<CliRoutingMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "static" => Ok(CliRoutingMode::Static),
-        "fsm" | "fill_spill_merge" | "fill-spill-merge" => Ok(CliRoutingMode::Fsm),
-        other => Err(lidar::Error::InvalidArgument(format!(
-            "invalid routing '{other}'; expected static or fsm"
-        ))),
-    }
-}
-
-fn parse_delineation_method_str(s: &str) -> lidar::Result<CliDelineationMethod> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "level-set" | "level_set" | "levelset" => Ok(CliDelineationMethod::LevelSet),
-        "merge-tree" | "merge_tree" | "mergetree" => Ok(CliDelineationMethod::MergeTree),
-        other => Err(lidar::Error::InvalidArgument(format!(
-            "invalid delineation_method '{other}'; expected level-set or merge-tree"
-        ))),
-    }
-}
-
-fn parse_f64_list(s: &str) -> lidar::Result<Vec<f64>> {
-    let parsed: Vec<f64> = s
-        .split(',')
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| {
-            part.trim().parse::<f64>().map_err(|_| {
-                lidar::Error::InvalidArgument(format!("invalid numeric value: '{part}'"))
-            })
-        })
-        .collect::<lidar::Result<Vec<_>>>()?;
-    if parsed.is_empty() {
-        return Err(lidar::Error::InvalidArgument(
-            "numeric list cannot be empty".into(),
-        ));
-    }
-    Ok(parsed)
-}
-
-fn make_progress_control(verbosity: Verbosity) -> ExecutionControl {
-    let emit_mcp = std::env::var_os("LIDAR_MCP_PROGRESS").is_some();
-    let emit_verbose = verbosity.is_verbose();
-    if !emit_verbose && !emit_mcp {
-        return ExecutionControl::new();
-    }
-    let started = Instant::now();
-    let last_stage: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-    ExecutionControl::new().with_progress_fn(move |ev| {
-        if emit_mcp {
-            let payload = json!({
-                "stage": ev.stage,
-                "fraction": ev.fraction,
-                "message": ev.message,
-            });
-            eprintln!("{}{payload}", mcp::MCP_PROGRESS_PREFIX);
-        }
-        if emit_verbose {
-            let now = Instant::now();
-            let total_s = now.duration_since(started).as_secs_f64();
-            let mut guard = last_stage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((ref prev_name, prev_t)) = *guard
-                && prev_name != &ev.stage
-            {
-                let stage_s = now.duration_since(prev_t).as_secs_f64();
-                eprintln!("[lidar +{total_s:>6.3}s] finished {prev_name} ({stage_s:.3}s)");
-            }
-            let pct = (ev.fraction * 100.0).round() as u32;
-            match ev.message.as_deref() {
-                Some(msg) => eprintln!("[lidar +{total_s:>6.3}s] {pct:>3}% [{}] {msg}", ev.stage),
-                None => eprintln!("[lidar +{total_s:>6.3}s] {pct:>3}% [{}]", ev.stage),
-            }
-            if ev.stage == "complete" {
-                *guard = None;
-            } else if guard.as_ref().is_none_or(|(p, _)| p != &ev.stage) {
-                *guard = Some((ev.stage.clone(), now));
-            }
-        }
-    })
-}
-
-fn print_json(value: &impl serde::Serialize) -> lidar::Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).map_err(|e| lidar::Error::Algorithm(e.to_string()))?
-    );
-    Ok(())
-}
-
-#[cfg(feature = "download")]
-fn parse_u32_list(s: &str) -> lidar::Result<Vec<u32>> {
-    let parsed: Vec<u32> = s
-        .split(',')
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| {
-            part.trim()
-                .parse::<u32>()
-                .map_err(|_| lidar::Error::InvalidArgument(format!("invalid layer ID: '{part}'")))
-        })
-        .collect::<lidar::Result<Vec<_>>>()?;
-    if parsed.is_empty() {
-        return Err(lidar::Error::InvalidArgument(
-            "transportation layer list cannot be empty".into(),
-        ));
-    }
-    Ok(parsed)
-}
-
-fn parse_u8_list(s: &str) -> lidar::Result<Vec<u8>> {
-    let parsed: Vec<u8> = s
-        .split(',')
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| {
-            part.trim().parse::<u8>().map_err(|_| {
-                lidar::Error::InvalidArgument(format!(
-                    "invalid ASPRS classification code: '{part}'"
-                ))
-            })
-        })
-        .collect::<lidar::Result<Vec<_>>>()?;
-    if parsed.is_empty() {
-        return Err(lidar::Error::InvalidArgument(
-            "ASPRS classification code list cannot be empty".into(),
-        ));
-    }
-    Ok(parsed)
-}
-
-fn parse_return_kinds(s: &str) -> lidar::Result<Vec<ReturnKind>> {
-    lidar::pointcloud::parse_return_kinds(s)
-}
-
 #[derive(Args)]
-struct LidarToDsmArgs {
+pub(crate) struct LidarToDsmArgs {
     /// Input point cloud file (LAS, LAZ, COPC, PLY, E57)
     input: PathBuf,
     /// Output DSM GeoTIFF
@@ -668,7 +399,7 @@ struct LidarToDsmArgs {
 }
 
 #[derive(Args)]
-struct LidarToDtmArgs {
+pub(crate) struct LidarToDtmArgs {
     /// Input point cloud file (LAS, LAZ, COPC, PLY, E57)
     input: PathBuf,
     /// Output DTM GeoTIFF
@@ -726,7 +457,7 @@ struct LidarToDtmArgs {
 }
 
 #[derive(Args)]
-struct LidarToChmArgs {
+pub(crate) struct LidarToChmArgs {
     /// Input point cloud file (LAS, LAZ, COPC, PLY, E57)
     input: PathBuf,
     /// Output CHM GeoTIFF
@@ -787,7 +518,7 @@ struct LidarToChmArgs {
 }
 
 #[derive(Args)]
-struct PipelineArgs {
+pub(crate) struct PipelineArgs {
     /// Input raw DEM raster (may be omitted when provided in --config)
     #[arg(required_unless_present = "config")]
     input: Option<PathBuf>,
@@ -852,8 +583,11 @@ struct PipelineArgs {
     #[arg(long)]
     antecedent_depth: Option<PathBuf>,
     /// Optional SCS Type II design storm total precipitation in mm (overrides constant rainfall)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "hyetograph_csv")]
     scs_type2_mm: Option<f64>,
+    /// Optional custom hyetograph CSV file (`dt_h,intensity_cm_h` columns; mutually exclusive with --scs-type2-mm)
+    #[arg(long, conflicts_with = "scs_type2_mm")]
+    hyetograph_csv: Option<PathBuf>,
     /// Hydrologic routing mode (static = independent level-set timing, fsm = dynamic Fill-Spill-Merge cascade mass-balance; default static)
     #[arg(long, value_enum)]
     routing: Option<CliRoutingMode>,
@@ -905,13 +639,16 @@ struct PipelineArgs {
     /// Compress output GeoTIFFs with DEFLATE (supports =true/=false to override --config)
     #[arg(short = 'c', long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     compress: Option<bool>,
+    /// Validate configuration and path collisions and print the planned outputs without running or writing files
+    #[arg(long)]
+    dry_run: bool,
     /// Print summary as JSON
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Args)]
-struct TiledDepressionsArgs {
+pub(crate) struct TiledDepressionsArgs {
     /// Input DEM raster
     input: PathBuf,
     /// Output directory
@@ -973,7 +710,7 @@ struct TiledDepressionsArgs {
 }
 
 #[derive(Args)]
-struct ExportFramesArgs {
+pub(crate) struct ExportFramesArgs {
     /// Background DEM raster
     dem: PathBuf,
     /// Fill-time raster (fill_time.tif)
@@ -1013,7 +750,7 @@ struct ExportFramesArgs {
 }
 
 #[derive(Args)]
-struct SimulateInundationArgs {
+pub(crate) struct SimulateInundationArgs {
     /// Input sink elevation raster (sink.tif)
     sink: PathBuf,
     /// Input catchment hierarchy raster (catchment_hir.tif)
@@ -1045,8 +782,11 @@ struct SimulateInundationArgs {
     #[arg(long)]
     dem: Option<PathBuf>,
     /// Optional SCS Type II design storm total precipitation in mm (overrides constant rainfall)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "hyetograph_csv")]
     scs_type2_mm: Option<f64>,
+    /// Optional custom hyetograph CSV file (`dt_h,intensity_cm_h` columns; mutually exclusive with --scs-type2-mm)
+    #[arg(long, conflicts_with = "scs_type2_mm")]
+    hyetograph_csv: Option<PathBuf>,
     /// Optional runoff coefficient scalar (0..=1) or aligned GeoTIFF raster path
     #[arg(long)]
     runoff_coeff: Option<String>,
@@ -1065,7 +805,7 @@ struct SimulateInundationArgs {
 }
 
 #[derive(Args)]
-struct AnimateInundationArgs {
+pub(crate) struct AnimateInundationArgs {
     /// Background DEM raster (e.g. dem.tif)
     dem: PathBuf,
     /// Directory containing flood_*.tif rasters from simulate-inundation
@@ -1112,7 +852,7 @@ struct AnimateInundationArgs {
 
 #[cfg(feature = "download")]
 #[derive(Args)]
-struct DownloadArgs {
+pub(crate) struct DownloadArgs {
     /// Output directory for downloaded federal datasets and manifest.json
     #[arg(short = 'o', long)]
     out_dir: PathBuf,
@@ -1179,7 +919,7 @@ struct DownloadArgs {
 }
 
 #[derive(Args)]
-struct PreviewArgs {
+pub(crate) struct PreviewArgs {
     /// Input DEM or DSM raster
     dem: PathBuf,
     /// Output PNG file path (in MCP mode, omit -o to return the PNG directly as inline image content)
@@ -1221,7 +961,7 @@ struct PreviewArgs {
 }
 
 #[derive(Args)]
-struct ConnectivityGraphArgs {
+pub(crate) struct ConnectivityGraphArgs {
     /// Input DEM raster
     input: PathBuf,
     /// Optional output file path (.json, .graphml, or .csv; prints to stdout if omitted)
@@ -1265,8 +1005,83 @@ struct ConnectivityGraphArgs {
     json: bool,
 }
 
+#[derive(Args)]
+pub(crate) struct ClassifyArtifactsArgs {
+    /// Input DEM raster
+    pub(crate) input: PathBuf,
+    /// Optional output CSV file for embankment artifact candidates
+    #[arg(long)]
+    pub(crate) out_csv: Option<PathBuf>,
+    /// Optional output JSON file for embankment artifact candidates
+    #[arg(long)]
+    pub(crate) out_json: Option<PathBuf>,
+    /// Median filter kernel size (1 = skip filtering)
+    #[arg(short = 'k', long, default_value_t = 3)]
+    pub(crate) kernel: usize,
+    /// Minimum depression size in pixels
+    #[arg(short = 'm', long, default_value_t = 1000)]
+    pub(crate) min_size: usize,
+    /// Minimum depression depth
+    #[arg(short = 'd', long, default_value_t = 0.3)]
+    pub(crate) min_depth: f64,
+    /// Vertical level-set slicing interval (ignored with --delineation-method merge-tree)
+    #[arg(short = 'i', long, default_value_t = 0.3)]
+    pub(crate) interval: f64,
+    /// Depression delineation algorithm (level-set or merge-tree)
+    #[arg(long, value_enum, default_value_t = CliDelineationMethod::MergeTree)]
+    pub(crate) delineation_method: CliDelineationMethod,
+    /// Maximum search distance across a suspected road/embankment barrier in meters
+    #[arg(long, default_value_t = 60.0)]
+    pub(crate) max_barrier_width: f64,
+    /// Minimum elevation drop below spill rim on the far side of the barrier
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) min_exit_drop: f64,
+    /// Composite score threshold in [0.0, 1.0] for flagging likely artifacts
+    #[arg(long, default_value_t = 0.55)]
+    pub(crate) score_threshold: f64,
+    /// Evaluate all hierarchy levels instead of only leaf (level 1) depressions
+    #[arg(long)]
+    pub(crate) all_levels: bool,
+    /// Print candidates and summary as JSON
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(feature = "download")]
+#[derive(Args)]
+pub(crate) struct StreamLidarArgs {
+    /// Remote public HTTPS COPC (.copc.laz) or Entwine Point Tile (ept.json) URL
+    pub(crate) source_url: String,
+    /// Output point cloud file (.laz, .las, .copc.laz, .ply, .e57)
+    pub(crate) output: PathBuf,
+    /// Optional WGS 84 bounding box filter (min_lon,min_lat,max_lon,max_lat)
+    #[arg(long, allow_hyphen_values = true, value_name = "MINX,MINY,MAXX,MAXY")]
+    pub(crate) bbox_wgs84: Option<String>,
+    /// Optional native-CRS bounding box filter (min_x,min_y,max_x,max_y)
+    #[arg(long, allow_hyphen_values = true, value_name = "MINX,MINY,MAXX,MAXY")]
+    pub(crate) bbox_native: Option<String>,
+    /// Optional comma-separated ASPRS classification codes to keep (e.g. 2,6)
+    #[arg(long)]
+    pub(crate) classifications: Option<String>,
+    /// Optional comma-separated return kinds to keep (first,last,only,intermediate)
+    #[arg(long)]
+    pub(crate) return_kinds: Option<String>,
+    /// Maximum octree hierarchy depth to stream
+    #[arg(long)]
+    pub(crate) max_level: Option<u32>,
+    /// Target minimum point spacing in dataset units
+    #[arg(long)]
+    pub(crate) resolution: Option<f64>,
+    /// Optional cap on total streamed points
+    #[arg(long)]
+    pub(crate) max_points: Option<usize>,
+    /// Print summary as JSON
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand)]
-enum Commands {
+pub(crate) enum Commands {
     /// Apply a moving-window mean filter to a DEM
     MeanFilter {
         /// Input DEM raster
@@ -2000,6 +1815,11 @@ enum Commands {
     },
     /// Build a directed depression fill-and-spill / merge connectivity graph (JSON, GraphML, or edge CSV)
     ConnectivityGraph(Box<ConnectivityGraphArgs>),
+    /// Classify depressions as likely road/embankment artifacts vs natural sinks
+    ClassifyArtifacts(Box<ClassifyArtifactsArgs>),
+    /// Stream an Area of Interest from a remote HTTPS COPC or EPT point cloud to a local file
+    #[cfg(feature = "download")]
+    StreamLidar(Box<StreamLidarArgs>),
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
         /// Target shell
@@ -2011,6 +1831,9 @@ enum Commands {
         /// Cooperative guardrail restricting MCP tool path arguments to the given directory before invocation (repeatable; pair with OS sandboxing for kernel-level isolation)
         #[arg(long = "allow-dir", value_name = "DIR")]
         allow_dir: Vec<PathBuf>,
+        /// Optional per-tool execution timeout in seconds (kills and reaps the direct tool subprocess; grandchildren of wrapper launchers are not killed)
+        #[arg(long = "tool-timeout-secs", value_name = "SECONDS")]
+        tool_timeout_secs: Option<f64>,
     },
 }
 
@@ -2018,2381 +1841,87 @@ fn dispatch(
     command: Commands,
     lidar_cmd: Option<Vec<OsString>>,
     verbosity: Verbosity,
+    max_runtime_secs: Option<f64>,
 ) -> lidar::Result<()> {
+    if let Some(secs) = max_runtime_secs {
+        helpers::parse_positive_duration("--max-runtime-secs", secs)?;
+    }
     let cmd_started = Instant::now();
     let emit_cmd_elapsed = !matches!(command, Commands::Mcp { .. } | Commands::Completions { .. });
     match command {
-        Commands::MeanFilter {
-            input,
-            output,
-            kernel_size,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            mean_filter_file(&input, kernel_size, Some(&output))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "kernel_size": kernel_size,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved mean-filtered raster to {}", output.display());
-            }
-        }
-        Commands::MedianFilter {
-            input,
-            output,
-            kernel_size,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            median_filter_file(&input, kernel_size, Some(&output))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "kernel_size": kernel_size,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved median-filtered raster to {}", output.display());
-            }
-        }
-        Commands::GaussianFilter {
-            input,
-            output,
-            sigma,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            gaussian_filter_file(&input, sigma, Some(&output))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "sigma": sigma,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved Gaussian-filtered raster to {}", output.display());
-            }
-        }
-        Commands::BilateralFilter {
-            input,
-            output,
-            spatial_sigma,
-            range_sigma,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            bilateral_filter_file(&input, spatial_sigma, range_sigma, Some(&output))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "spatial_sigma": spatial_sigma,
-                    "range_sigma": range_sigma,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved bilateral-filtered raster to {}", output.display());
-            }
-        }
-        Commands::FeaturePreservingSmoothing {
-            input,
-            output,
-            filter_size,
-            norm_diff,
-            num_iter,
-            max_z_change,
-            compress,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            let opts = FeaturePreservingOptions {
-                filter_size,
-                norm_diff_deg: norm_diff,
-                num_iter,
-                max_z_change,
-                compress,
-            };
-            feature_preserving_smoothing_file(&input, &opts, Some(&output))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "filter_size": filter_size,
-                    "norm_diff": norm_diff,
-                    "num_iter": num_iter,
-                    "max_z_change": max_z_change,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Saved feature-preserving smoothed raster to {}",
-                    output.display()
-                );
-            }
-        }
-        Commands::Dinf {
-            input,
-            direction,
-            accumulation,
-            compress,
-            json,
-        } => {
-            if let Some(ref dir_path) = direction {
-                ensure_parent_dir(dir_path)?;
-                ensure_no_cli_path_collision(&input, dir_path)?;
-            }
-            if let Some(ref acc_path) = accumulation {
-                ensure_parent_dir(acc_path)?;
-                ensure_no_cli_path_collision(&input, acc_path)?;
-            }
-            if let (Some(dir_p), Some(acc_p)) = (&direction, &accumulation) {
-                ensure_no_cli_path_collision(dir_p, acc_p)?;
-            }
-            let dem = load_raster::<f64>(&input, None)?;
-            if let Some(ref dir_path) = direction {
-                let dir = dinf_flow_direction(&dem)?;
-                save_raster(&dir, dir_path, Some("dinf_flow_direction"), compress)?;
-            }
-            if let Some(ref acc_path) = accumulation {
-                let acc = dinf_flow_accumulation(&dem)?;
-                save_raster(&acc, acc_path, Some("dinf_flow_accumulation"), compress)?;
-            }
-            if json {
-                print_json(&json!({
-                    "input": input,
-                    "direction": direction,
-                    "accumulation": accumulation,
-                    "width": dem.width(),
-                    "height": dem.height(),
-                }))?;
-            } else if !verbosity.is_quiet() {
-                if let Some(ref p) = direction {
-                    println!("Saved D-infinity flow direction to {}", p.display());
-                }
-                if let Some(ref p) = accumulation {
-                    println!("Saved D-infinity flow accumulation to {}", p.display());
-                }
-            }
-        }
-        Commands::Mfd {
-            input,
-            output,
-            exponent,
-            compress,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            let dem = load_raster::<f64>(&input, None)?;
-            let acc = mfd_flow_accumulation(&dem, exponent)?;
-            ensure_parent_dir(&output)?;
-            ensure_no_cli_path_collision(&input, &output)?;
-            save_raster(&acc, &output, Some("mfd_flow_accumulation"), compress)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "exponent": exponent,
-                    "width": acc.width(),
-                    "height": acc.height(),
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved MFD flow accumulation to {}", output.display());
-            }
-        }
-        Commands::Twi {
-            input,
-            output,
-            flow_acc,
-            compress,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            if let Some(ref fa_path) = flow_acc {
-                ensure_no_cli_path_collision(fa_path, &output)?;
-            }
-            let dem = load_raster::<f64>(&input, None)?;
-            let fa = match &flow_acc {
-                Some(p) => Some(load_raster::<f64>(p, None)?),
-                None => None,
-            };
-            let twi = compute_twi(&dem, fa.as_ref())?;
-            ensure_parent_dir(&output)?;
-            ensure_no_cli_path_collision(&input, &output)?;
-            if let Some(ref fa_path) = flow_acc {
-                ensure_no_cli_path_collision(fa_path, &output)?;
-            }
-            save_raster(&twi, &output, Some("twi"), compress)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "width": twi.width(),
-                    "height": twi.height(),
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved TWI raster to {}", output.display());
-            }
-        }
-        Commands::Hand {
-            input,
-            output,
-            stream_mask,
-            stream_threshold,
-            compress,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            if let Some(ref mask_path) = stream_mask {
-                ensure_no_cli_path_collision(mask_path, &output)?;
-            }
-            let dem = load_raster::<f64>(&input, None)?;
-            let hand = if let Some(ref mask_path) = stream_mask {
-                let raw_mask = load_raster::<f64>(mask_path, None)?;
-                let nd = raw_mask.no_data();
-                let u8_data: Vec<u8> = raw_mask
-                    .data()
-                    .iter()
-                    .map(|&v| u8::from(v.is_finite() && !v.rd_eq(nd) && v > 0.0))
-                    .collect();
-                let mut mask =
-                    lidar::Array2D::from_vec(raw_mask.width(), raw_mask.height(), u8_data)?;
-                mask.copy_metadata_from(&raw_mask);
-                mask.set_no_data(0);
-                compute_hand(&dem, &mask)?
-            } else {
-                let thresh = stream_threshold.unwrap_or(100.0);
-                compute_hand_from_threshold(&dem, thresh)?
-            };
-            ensure_parent_dir(&output)?;
-            ensure_no_cli_path_collision(&input, &output)?;
-            if let Some(ref mask_path) = stream_mask {
-                ensure_no_cli_path_collision(mask_path, &output)?;
-            }
-            save_raster(&hand, &output, Some("hand"), compress)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "width": hand.width(),
-                    "height": hand.height(),
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved HAND raster to {}", output.display());
-            }
-        }
-        Commands::BurnStreams {
-            input,
-            streams,
-            output,
-            depth,
-            width,
-            buffer_cells,
-            smooth_drop,
-            compress,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            ensure_no_cli_path_collision(&streams, &output)?;
-            let opts = BurnStreamsOptions {
-                burn_depth: depth,
-                stream_width_cells: width,
-                buffer_cells,
-                smooth_drop,
-                compress,
-            };
-            let (_dem, burned_cells) = burn_streams_file(&input, &streams, &output, &opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "cells_burned": burned_cells,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Burned streams ({burned_cells} cells modified) to {}",
-                    output.display()
-                );
-            }
-        }
-        Commands::MergeTree {
-            input,
-            out_dir,
-            dem,
-            dem_is_refined,
-            min_size,
-            min_depth,
-            topology,
-            max_rating_curve_points,
-            compress,
-            json,
-        } => {
-            let id_path = out_dir.join("depression_id.tif");
-            let lvl_path = out_dir.join("depression_level.tif");
-            let csv_path = out_dir.join("depressions_info.csv");
-            let nodes_path = out_dir.join("merge_tree_nodes.json");
-            let curves_path = out_dir.join("rating_curves.csv");
-            for cand in [&id_path, &lvl_path, &csv_path, &nodes_path, &curves_path] {
-                ensure_no_cli_path_collision(&input, cand)?;
-                if let Some(ref d) = dem {
-                    ensure_no_cli_path_collision(d, cand)?;
-                }
-            }
-            let sink_arr = load_raster::<f64>(&input, None)?;
-            let opts = MergeTreeOptions {
-                min_size,
-                min_depth,
-                topology: topology.into(),
-                dem_is_refined,
-                max_rating_curve_points,
-            };
-            for cand in [&id_path, &lvl_path, &csv_path, &nodes_path, &curves_path] {
-                ensure_no_cli_path_collision(&input, cand)?;
-                if let Some(ref d) = dem {
-                    ensure_no_cli_path_collision(d, cand)?;
-                }
-            }
-            let control = make_progress_control(verbosity);
-            let res = match &dem {
-                Some(dem_path) => {
-                    let dem_arr = load_raster::<f64>(dem_path, None)?;
-                    delineate_depressions_merge_tree_with_dem_in_memory_with_control(
-                        &sink_arr, &dem_arr, &opts, &control,
-                    )?
-                }
-                None => delineate_depressions_merge_tree_in_memory_with_control(
-                    &sink_arr, &opts, &control,
-                )?,
-            };
-            std::fs::create_dir_all(&out_dir)?;
-            for cand in [&id_path, &lvl_path, &csv_path, &nodes_path, &curves_path] {
-                ensure_no_cli_path_collision(&input, cand)?;
-                if let Some(ref d) = dem {
-                    ensure_no_cli_path_collision(d, cand)?;
-                }
-            }
-            save_raster(
-                &res.depressions.depression_id,
-                &id_path,
-                Some("merge_tree: depression_id"),
-                compress,
-            )?;
-            save_raster(
-                &res.depressions.depression_level,
-                &lvl_path,
-                Some("merge_tree: depression_level"),
-                compress,
-            )?;
-            write_depressions_csv(&res.depressions.depressions, &csv_path)?;
-            let nodes_json = serde_json::to_string_pretty(&res.nodes)
-                .map_err(|e| lidar::Error::Algorithm(e.to_string()))?;
-            std::fs::write(&nodes_path, nodes_json)?;
-            let wrote_curves = if !res.rating_curves.is_empty() {
-                write_rating_curves_csv(&res.rating_curves, &curves_path)?;
-                Some(curves_path)
-            } else {
-                None
-            };
-            if json {
-                print_json(&json!({
-                    "out_dir": out_dir,
-                    "num_nodes": res.nodes.len(),
-                    "num_regions": res.depressions.num_regions,
-                    "max_level": res.depressions.max_level,
-                    "num_rating_curve_points": res.rating_curves.len(),
-                    "depression_id_path": id_path,
-                    "depression_level_path": lvl_path,
-                    "csv_path": csv_path,
-                    "nodes_json_path": nodes_path,
-                    "rating_curves_csv_path": wrote_curves,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Merge-tree delineation complete: {} node(s) across {} region(s) (max level = {})",
-                    res.nodes.len(),
-                    res.depressions.num_regions,
-                    res.depressions.max_level
-                );
-                println!("  nodes JSON: {}", nodes_path.display());
-                println!("  csv:        {}", csv_path.display());
-            }
-        }
-        Commands::ExtractSinks {
-            input,
-            out_dir,
-            min_size,
-            filled_dem,
-            topology,
-            drop_intermediates,
-            compress,
-            json,
-        } => {
-            let opts = ExtractSinksOptions {
-                min_size,
-                filled_dem,
-                topology: topology.into(),
-                keep_files: !drop_intermediates,
-                compress,
-            };
-            let res = extract_sinks(&input, &out_dir, &opts)?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!("Extracted {} sink region(s)", res.depressions.len());
-                if let Some(ref sink_path) = res.sink_path {
-                    println!("  sink: {}", sink_path.display());
-                }
-                println!("  gpkg: {}", res.gpkg_path.display());
-            }
-        }
-        Commands::DelineateDepressions {
-            in_sink,
-            out_dir,
-            min_size,
-            min_depth,
-            interval,
-            level_shp,
-            comb_tif,
-            gpkg,
-            compress,
-            json,
-        } => {
-            let opts = DelineateOptions {
-                min_size,
-                min_depth,
-                interval,
-                bool_level_shp: level_shp,
-                bool_comb_tif: comb_tif,
-                export_gpkg: gpkg,
-                compress,
-                ..Default::default()
-            };
-            let res = delineate_depressions(&in_sink, &out_dir, &opts)?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Delineated {} nested depression(s) across {} region(s) (max level = {})",
-                    res.depressions.len(),
-                    res.num_regions,
-                    res.max_level
-                );
-                println!("  depression_id:    {}", res.depression_id_path.display());
-                println!(
-                    "  depression_level: {}",
-                    res.depression_level_path.display()
-                );
-                println!("  shapefile:        {}", res.shapefile_path.display());
-                if let Some(ref gp) = res.gpkg_path {
-                    println!("  gpkg:             {}", gp.display());
-                }
-                println!("  csv:              {}", res.csv_path.display());
-            }
-        }
-        Commands::DelineateMounts {
-            input,
-            out_dir,
-            min_size,
-            min_height,
-            interval,
-            level_shp,
-            comb_tif,
-            gpkg,
-            compress,
-            json,
-        } => {
-            let opts = DelineateOptions {
-                min_size,
-                min_depth: min_height,
-                interval,
-                bool_level_shp: level_shp,
-                bool_comb_tif: comb_tif,
-                export_gpkg: gpkg,
-                compress,
-                ..Default::default()
-            };
-            let res = delineate_mounts(&input, &out_dir, &opts)?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Delineated {} nested mount(s) across {} region(s) (max level = {})",
-                    res.mounts.depressions.len(),
-                    res.mounts.num_regions,
-                    res.mounts.max_level
-                );
-                println!(
-                    "  depression_id:    {}",
-                    res.mounts.depression_id_path.display()
-                );
-                println!(
-                    "  depression_level: {}",
-                    res.mounts.depression_level_path.display()
-                );
-                println!(
-                    "  shapefile:        {}",
-                    res.mounts.shapefile_path.display()
-                );
-                if let Some(ref gp) = res.mounts.gpkg_path {
-                    println!("  gpkg:             {}", gp.display());
-                }
-                println!("  csv:              {}", res.mounts.csv_path.display());
-            }
-        }
-        Commands::FlipDem {
-            input,
-            output,
-            delta,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            flip_dem_file(&input, delta, Some(&output))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "delta": delta,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved flipped DEM to {}", output.display());
-            }
-        }
-        Commands::Polygonize {
-            input,
-            output,
-            field_name,
-            json,
-        } => {
-            let count = polygonize(&input, &output, &field_name)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "field_name": field_name,
-                    "feature_count": count,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Polygonized {count} feature(s) to {}", output.display());
-            }
-        }
-        Commands::Mosaic {
-            inputs,
-            output,
-            resampling,
-            compress,
-            cog,
-            json,
-        } => {
-            let r = parse_resampling(&resampling)?;
-            let out_opts = RasterOutputOptions { compress, cog };
-            mosaic_with_options(&inputs, &output, r, &out_opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "input_count": inputs.len(),
-                    "resampling": resampling,
-                    "compress": compress,
-                    "cog": cog,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Mosaicked {} raster(s) to {}",
-                    inputs.len(),
-                    output.display()
-                );
-            }
-        }
-        Commands::Reproject {
-            input,
-            output,
-            crs,
-            resampling,
-            resolution,
-            compress,
-            cog,
-            json,
-        } => {
-            let r = parse_resampling(&resampling)?;
-            let res_pair = resolution.map(|v| (v, v));
-            let out_opts = RasterOutputOptions { compress, cog };
-            reproject_image_with_options(&input, &output, &crs, r, res_pair, &out_opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "crs": crs,
-                    "resampling": resampling,
-                    "resolution": resolution,
-                    "compress": compress,
-                    "cog": cog,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Reprojected to {} ({crs})", output.display());
-            }
-        }
-        Commands::Resample {
-            input,
-            output,
-            resolution,
-            resampling,
-            compress,
-            cog,
-            json,
-        } => {
-            let r = parse_resampling(&resampling)?;
-            let out_opts = RasterOutputOptions { compress, cog };
-            resample_with_options(&input, &output, resolution, r, &out_opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "resolution": resolution,
-                    "resampling": resampling,
-                    "compress": compress,
-                    "cog": cog,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Resampled to {} (resolution={resolution})",
-                    output.display()
-                );
-            }
-        }
-        Commands::Clip {
-            input,
-            mask,
-            output,
-            compress,
-            cog,
-            json,
-        } => {
-            let out_opts = RasterOutputOptions { compress, cog };
-            clip_image_with_options(&input, &mask, &output, &out_opts)?;
-            if json {
-                print_json(&json!({
-                    "input": input,
-                    "mask": mask,
-                    "output": output,
-                    "compress": compress,
-                    "cog": cog,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Clipped raster saved to {}", output.display());
-            }
-        }
-        Commands::ToCog {
-            input,
-            output,
-            compression,
-            json,
-        } => {
-            image_to_cog(&input, &output, Some(&compression))?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "compression": compression,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved COG to {}", output.display());
-            }
-        }
-        Commands::AddCrs {
-            input,
-            crs,
-            output,
-            json,
-        } => {
-            add_crs(&input, &crs, output.as_deref())?;
-            let target = output.as_deref().unwrap_or(&input);
-            if json {
-                print_json(&json!({
-                    "output": target,
-                    "crs": crs,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Assigned CRS {crs} to {}", target.display());
-            }
-        }
-        Commands::JoinTables {
-            in_vector,
-            in_csv,
-            out_vector,
-            vec_col,
-            csv_col,
-            json,
-        } => {
-            let count = join_csv_to_vector(&in_vector, &in_csv, &out_vector, &vec_col, &csv_col)?;
-            if json {
-                print_json(&json!({
-                    "output": out_vector,
-                    "feature_count": count,
-                    "vec_col": vec_col,
-                    "csv_col": csv_col,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Joined {count} feature(s) to {}", out_vector.display());
-            }
-        }
-        Commands::CsvToVector {
-            in_csv,
-            out_vector,
-            latitude,
-            longitude,
-            json,
-        } => {
-            let count = csv_points_to_vector(&in_csv, &out_vector, &latitude, &longitude)?;
-            if json {
-                print_json(&json!({
-                    "output": out_vector,
-                    "point_count": count,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Converted {count} point(s) to {}", out_vector.display());
-            }
-        }
-        Commands::ConvertLidar {
-            input,
-            output,
-            point_format,
-            minor_version,
-            json,
-        } => {
-            let n = convert_lidar(&input, &output, point_format, minor_version)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "point_count": n,
-                    "point_format": point_format,
-                    "minor_version": minor_version,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Converted {n} point(s) to {}", output.display());
-            }
-        }
-        Commands::ClassifyGround {
-            input,
-            output,
-            method,
-            ground_filter,
-            json,
-        } => {
-            ensure_no_cli_path_collision(&input, &output)?;
-            let mut cloud = read_lidar(&input)?;
-            if let Some(radius) = ground_filter.ror_radius {
-                cloud = filter_outliers_ror(&cloud, radius, ground_filter.ror_min_neighbors)?;
-            }
-            if let Some(k) = ground_filter.sor_k {
-                cloud = filter_outliers_statistical(&cloud, k, ground_filter.sor_sigma, true)?;
-            }
-            let opts = GroundClassifyOptions {
-                method: method.into(),
-                csf: ground_filter.build_csf(DEFAULT_GROUND_CLASS),
-                pmf: ground_filter.build_pmf(DEFAULT_GROUND_CLASS),
-                smrf: ground_filter.build_smrf(DEFAULT_GROUND_CLASS),
-            };
-            let classified = classify_ground_with_options(&cloud, &opts)?;
-            write_lidar(&classified, &output, &PointWriteOptions::default())?;
-            let point_count = classified.len();
-            let ground_count = classified
-                .classification_counts()
-                .into_iter()
-                .find(|&(c, _)| c == DEFAULT_GROUND_CLASS)
-                .map_or(0, |(_, n)| n);
-            if json {
-                print_json(&json!({
-                    "input": input,
-                    "output": output,
-                    "method": method.as_str(),
-                    "point_count": point_count,
-                    "ground_count": ground_count,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Classified {ground_count}/{point_count} ground point(s) ({}) to {}",
-                    method.as_str(),
-                    output.display()
-                );
-            }
-        }
-        Commands::LidarToDsm(args) => {
-            let LidarToDsmArgs {
-                input,
-                output,
-                resolution,
-                radius,
-                min_z,
-                max_z,
-                classification,
-                return_kind,
-                stat,
-                method,
-                window_size,
-                compress,
-                cog,
-                json,
-            } = *args;
-            let classifications = classification.as_deref().map(parse_u8_list).transpose()?;
-            let return_kinds = return_kind.as_deref().map(parse_return_kinds).transpose()?;
-            let opts = LidarToDsmOptions {
-                resolution,
-                radius,
-                min_z,
-                max_z,
-                classifications,
-                return_kinds,
-                stat: GridStat::parse(&stat)?,
-                method: GridMethod::parse(&method)?,
-                window_size,
-                compress,
-                cog,
-                ..Default::default()
-            };
-            let (cols, rows) = lidar_to_dsm(&input, &output, &opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "width": cols,
-                    "height": rows,
-                    "resolution": resolution,
-                    "compress": compress,
-                    "cog": cog,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Generated {cols}x{rows} DSM at {}", output.display());
-            }
-        }
-        Commands::LidarToDtm(args) => {
-            let LidarToDtmArgs {
-                input,
-                output,
-                ground_method,
-                ground_class,
-                resolution,
-                radius,
-                method,
-                stat,
-                window_size,
-                remove_outliers,
-                outlier_cell,
-                outlier_threshold,
-                compress,
-                cog,
-                tiled,
-                tile_size,
-                overlap,
-                ground_filter,
-                json,
-            } = *args;
-            let mut opts = LidarToDtmOptions {
-                resolution,
-                ground_method: ground_method.into(),
-                ground_class,
-                radius,
-                method: GridMethod::parse(&method)?,
-                stat: GridStat::parse(&stat)?,
-                window_size,
-                remove_outliers,
-                outlier_cell,
-                outlier_threshold,
-                compress,
-                cog,
-                ..Default::default()
-            };
-            ground_filter.apply_to_dtm(&mut opts);
-            let (cols, rows) = if tiled {
-                let control = make_progress_control(verbosity);
-                let tiled_opts = TiledPointCloudOptions {
-                    tile_size,
-                    overlap,
-                    dtm: opts,
-                    ..Default::default()
-                };
-                lidar_to_dtm_tiled_with_control(&input, &output, &tiled_opts, &control)?
-            } else {
-                lidar_to_dtm(&input, &output, &opts)?
-            };
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "width": cols,
-                    "height": rows,
-                    "resolution": resolution,
-                    "remove_outliers": remove_outliers,
-                    "compress": compress,
-                    "cog": cog,
-                    "tiled": tiled,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Generated {cols}x{rows} DTM at {}", output.display());
-            }
-        }
-        Commands::LidarToChm(args) => {
-            let LidarToChmArgs {
-                input,
-                output,
-                ground_method,
-                ground_class,
-                resolution,
-                radius,
-                window_size,
-                remove_outliers,
-                outlier_cell,
-                outlier_threshold,
-                pit_free,
-                height_thresholds,
-                max_triangle_edge,
-                compress,
-                cog,
-                tiled,
-                tile_size,
-                overlap,
-                ground_filter,
-                json,
-            } = *args;
-            let mut opts = LidarToDtmOptions {
-                resolution,
-                ground_method: ground_method.into(),
-                ground_class,
-                radius,
-                window_size,
-                remove_outliers,
-                outlier_cell,
-                outlier_threshold,
-                compress,
-                cog,
-                ..Default::default()
-            };
-            ground_filter.apply_to_dtm(&mut opts);
-            let (cols, rows) = if pit_free {
-                let thresholds = match height_thresholds.as_deref() {
-                    Some(s) => parse_f64_list(s)?,
-                    None => PitFreeChmOptions::default().height_thresholds,
-                };
-                let pf_opts = PitFreeChmOptions {
-                    resolution,
-                    height_thresholds: thresholds,
-                    max_triangle_edge,
-                    dtm: opts,
-                    compress,
-                    cog,
-                };
-                let arr = lidar_to_chm_pit_free(&input, &output, &pf_opts)?;
-                (arr.width(), arr.height())
-            } else if tiled {
-                let control = make_progress_control(verbosity);
-                let tiled_opts = TiledPointCloudOptions {
-                    tile_size,
-                    overlap,
-                    dtm: opts,
-                    ..Default::default()
-                };
-                lidar_to_chm_tiled_with_control(&input, &output, &tiled_opts, &control)?
-            } else {
-                lidar_to_chm(&input, &output, &opts)?
-            };
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "width": cols,
-                    "height": rows,
-                    "resolution": resolution,
-                    "remove_outliers": remove_outliers,
-                    "pit_free": pit_free,
-                    "compress": compress,
-                    "cog": cog,
-                    "tiled": tiled,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Generated {cols}x{rows} CHM at {}", output.display());
-            }
-        }
-        Commands::BreachDepressions {
-            input,
-            output,
-            mode,
-            max_depth,
-            max_length,
-            fill_remaining,
-            compress,
-            json,
-        } => {
-            let breach_mode: BreachMode = mode.into();
-            let mut opts = BreachOptions::for_mode(breach_mode, max_depth, max_length);
-            if max_depth == Some(0.0) {
-                opts.max_depth = None;
-            }
-            if max_length == Some(0) {
-                opts.max_length = None;
-            }
-            opts.fill_remaining = fill_remaining;
-            opts.compress = compress;
-            breach_depressions_file(&input, &output, &opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "mode": format!("{breach_mode:?}").to_ascii_lowercase(),
-                    "max_depth": opts.max_depth,
-                    "max_length": opts.max_length,
-                    "fill_remaining": fill_remaining,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!("Saved breached DEM to {}", output.display());
-            }
-        }
-        Commands::BurnCulverts {
-            input,
-            culverts,
-            output,
-            half_width,
-            depth_offset,
-            point_radius,
-            compress,
-            json,
-        } => {
-            let opts = BurnCulvertsOptions {
-                half_width_cells: half_width,
-                depth_offset,
-                point_radius_cells: point_radius,
-                compress,
-            };
-            let (_out, carved) = burn_culverts_file(&input, &culverts, &output, &opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "cells_lowered": carved,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Burned culverts ({carved} cells lowered) to {}",
-                    output.display()
-                );
-            }
-        }
-        Commands::Pipeline(args) => {
-            let PipelineArgs {
-                input,
-                out_dir,
-                config,
-                kernel,
-                min_size,
-                min_depth,
-                interval,
-                delineation_method,
-                rain_intensity,
-                duration,
-                time_step,
-                breach_mode,
-                breach_max_depth,
-                breach_max_length,
-                breach_fill_remaining,
-                culverts,
-                runoff_coeff,
-                curve_number,
-                cn,
-                infiltration,
-                antecedent_depth,
-                scs_type2_mm,
-                routing,
-                green_ampt_ks,
-                green_ampt_psi,
-                green_ampt_dtheta,
-                hazard_dir,
-                recession_et_cm_h,
-                recession_seepage_cm_h,
-                recession_max_h,
-                attenuate_travel_time_h,
-                attenuate_dt_h,
-                attenuate_reservoirs,
-                streams,
-                use_f32,
-                no_rasters,
-                no_vectors,
-                no_graph,
-                compress,
-                json,
-            } = *args;
-            if config.is_some() && std::env::var_os("LIDAR_MCP_TOOL").is_some() {
-                return Err(lidar::Error::InvalidArgument(
-                    "--config is disabled inside MCP tool invocations; pass explicit validated CLI flags instead"
-                        .into(),
-                ));
-            }
-            let cfg = match config {
-                Some(ref p) => load_pipeline_config(p)?,
-                None => PipelineConfig::default(),
-            };
-            let input = input.or(cfg.input).ok_or_else(|| {
-                lidar::Error::InvalidArgument(
-                    "pipeline requires an input DEM path (pass positional INPUT or set `input` in --config)"
-                        .into(),
-                )
-            })?;
-            let out_dir = out_dir.or(cfg.out_dir).ok_or_else(|| {
-                lidar::Error::InvalidArgument(
-                    "pipeline requires an output directory (pass positional OUT_DIR or set `out_dir` in --config)"
-                        .into(),
-                )
-            })?;
-            let kernel = kernel.or(cfg.kernel).unwrap_or(DEFAULT_KERNEL_SIZE);
-            let min_size = min_size.or(cfg.min_size).unwrap_or(DEFAULT_MIN_SIZE);
-            let min_depth = min_depth.or(cfg.min_depth).unwrap_or(DEFAULT_MIN_DEPTH);
-            let interval = interval.or(cfg.interval).unwrap_or(DEFAULT_INTERVAL);
-            let rain_intensity = rain_intensity
-                .or(cfg.rain_intensity)
-                .unwrap_or(DEFAULT_RAIN_INTENSITY_CM_H);
-            let scs_type2_mm = scs_type2_mm.or(cfg.scs_type2_mm);
-            let duration = duration
-                .or(cfg.duration)
-                .unwrap_or(if scs_type2_mm.is_some() { 24.0 } else { 50.0 });
-            let time_step = time_step.or(cfg.time_step).unwrap_or(DEFAULT_TIME_STEP_H);
-            let breach_mode = match breach_mode {
-                Some(m) => Some(m),
-                None => cfg
-                    .breach_mode
-                    .as_deref()
-                    .map(parse_breach_mode_str)
-                    .transpose()?,
-            };
-            let breach_max_depth = breach_max_depth.or(cfg.breach_max_depth);
-            let breach_max_length = breach_max_length.or(cfg.breach_max_length);
-            let breach_fill_remaining = breach_fill_remaining
-                .or(cfg.breach_fill_remaining)
-                .unwrap_or(false);
-            let culverts = culverts.or(cfg.culverts);
-            let infiltration = infiltration.or(cfg.infiltration);
-            let antecedent_depth = antecedent_depth.or(cfg.antecedent_depth);
-            let streams = streams.or(cfg.streams);
-            let routing = match routing {
-                Some(r) => r,
-                None => cfg
-                    .routing
-                    .as_deref()
-                    .map(parse_routing_mode_str)
-                    .transpose()?
-                    .unwrap_or(CliRoutingMode::Static),
-            };
-            let delineation_method = match delineation_method {
-                Some(m) => m,
-                None => cfg
-                    .delineation_method
-                    .as_deref()
-                    .map(parse_delineation_method_str)
-                    .transpose()?
-                    .unwrap_or(CliDelineationMethod::LevelSet),
-            };
-            let ga_ks = green_ampt_ks.or(cfg.green_ampt_ks);
-            let ga_psi = green_ampt_psi.or(cfg.green_ampt_psi);
-            let ga_dtheta = green_ampt_dtheta.or(cfg.green_ampt_dtheta);
-            let green_ampt = match (ga_ks, ga_psi, ga_dtheta) {
-                (None, None, None) => None,
-                (Some(ks_cm_h), Some(psi_cm), Some(delta_theta)) => {
-                    let ga = GreenAmptParams {
-                        ks_cm_h,
-                        psi_cm,
-                        delta_theta,
-                    };
-                    ga.validate()?;
-                    Some(ga)
-                }
-                _ => {
-                    return Err(lidar::Error::InvalidArgument(
-                        "Green-Ampt infiltration requires all three of --green-ampt-ks, --green-ampt-psi, and --green-ampt-dtheta"
-                            .into(),
-                    ));
-                }
-            };
-            let hazard_dir = hazard_dir.or(cfg.hazard_dir);
-            let recession_et_cm_h = recession_et_cm_h.or(cfg.recession_et_cm_h);
-            let recession_seepage_cm_h = recession_seepage_cm_h.or(cfg.recession_seepage_cm_h);
-            let recession_max_h = recession_max_h.or(cfg.recession_max_h);
-            let attenuate_travel_time_h = attenuate_travel_time_h.or(cfg.attenuate_travel_time_h);
-            let att_defaults = SpillAttenuationOptions::default();
-            let attenuate_dt_h = attenuate_dt_h
-                .or(cfg.attenuate_dt_h)
-                .unwrap_or(att_defaults.dt_h);
-            let attenuate_reservoirs = attenuate_reservoirs
-                .or(cfg.attenuate_reservoirs)
-                .unwrap_or(att_defaults.num_reservoirs);
-            let want_recession = recession_et_cm_h.is_some()
-                || recession_seepage_cm_h.is_some()
-                || recession_max_h.is_some();
-            let want_post_fsm =
-                hazard_dir.is_some() || want_recession || attenuate_travel_time_h.is_some();
-            if want_post_fsm && !matches!(routing, CliRoutingMode::Fsm) {
-                return Err(lidar::Error::InvalidArgument(
-                    "--hazard-dir, --recession-*, and --attenuate-travel-time-h require --routing fsm"
-                        .into(),
-                ));
-            }
-            let fsm_recession = if want_recession {
-                let defaults = RecessionOptions::default();
-                Some(RecessionOptions {
-                    et_cm_h: recession_et_cm_h.unwrap_or(defaults.et_cm_h),
-                    seepage_cm_h: recession_seepage_cm_h.unwrap_or(defaults.seepage_cm_h),
-                    max_recession_h: recession_max_h.unwrap_or(defaults.max_recession_h),
-                })
-            } else {
-                None
-            };
-            let fsm_attenuation = attenuate_travel_time_h.map(|tt_h| SpillAttenuationOptions {
-                mean_travel_time_h: tt_h,
-                dt_h: attenuate_dt_h,
-                num_reservoirs: attenuate_reservoirs,
-                tail_duration_h: None,
-            });
-            let use_f32 = use_f32.or(cfg.use_f32).unwrap_or(false);
-            let no_rasters = no_rasters.or(cfg.no_rasters).unwrap_or(false);
-            let no_vectors = no_vectors.or(cfg.no_vectors).unwrap_or(false);
-            let no_graph = no_graph.or(cfg.no_graph).unwrap_or(false);
-            let compress = compress.or(cfg.compress).unwrap_or(false);
-
-            // Resolve mutually exclusive runoff controls (CLI overrides config when a CLI flag
-            // is supplied; conflicting combinations inside config are rejected).
-            let cli_runoff_count = usize::from(runoff_coeff.is_some())
-                + usize::from(curve_number.is_some())
-                + usize::from(cn.is_some());
-            let (runoff_coeff, curve_number, cn) = if cli_runoff_count > 0 {
-                (runoff_coeff, curve_number, cn)
-            } else {
-                let cfg_count = usize::from(cfg.runoff_coeff.is_some())
-                    + usize::from(cfg.curve_number.is_some())
-                    + usize::from(cfg.cn.is_some());
-                if cfg_count > 1 {
-                    return Err(lidar::Error::InvalidArgument(
-                        "pipeline config cannot specify more than one of `runoff_coeff`, `curve_number`, and `cn`"
-                            .into(),
-                    ));
-                }
-                (cfg.runoff_coeff, cfg.curve_number, cfg.cn)
-            };
-
-            if breach_max_length.is_some() && breach_max_depth.is_none() && breach_mode.is_none() {
-                return Err(lidar::Error::InvalidArgument(
-                    "--breach-max-length requires --breach-max-depth or --breach-mode".into(),
-                ));
-            }
-            let hyetograph = scs_type2_mm
-                .map(|mm| scs_type2_hyetograph(mm, duration, time_step))
-                .transpose()?;
-            let breach = if breach_mode.is_some() || breach_max_depth.is_some() {
-                let mode: BreachMode = breach_mode.map(Into::into).unwrap_or(BreachMode::Selective);
-                let md_arg = breach_max_depth.filter(|&md| md != 0.0);
-                let mut opts = BreachOptions::for_mode(mode, md_arg, breach_max_length);
-                if breach_max_depth == Some(0.0) {
-                    opts.max_depth = None;
-                }
-                if breach_max_length == Some(0) {
-                    opts.max_length = None;
-                }
-                opts.fill_remaining = breach_fill_remaining;
-                Some(opts)
-            } else if breach_fill_remaining {
-                return Err(lidar::Error::InvalidArgument(
-                    "--breach-fill-remaining requires --breach-mode or --breach-max-depth".into(),
-                ));
-            } else {
-                None
-            };
-            let routing_mode: RoutingMode = routing.into();
-            let mut candidate_outputs = vec![
-                out_dir.join("depressions.csv"),
-                out_dir.join("catchments.csv"),
-                out_dir.join("inundation_curve.csv"),
-                out_dir.join("summary.json"),
-            ];
-            if !no_rasters {
-                for name in [
-                    "depth.tif",
-                    "depression_id.tif",
-                    "depression_level.tif",
-                    "catchment_hir.tif",
-                    "fill_time.tif",
-                ] {
-                    candidate_outputs.push(out_dir.join(name));
-                }
-            }
-            if !no_vectors {
-                candidate_outputs.push(out_dir.join("depressions.gpkg"));
-                candidate_outputs.push(out_dir.join("spill_paths.gpkg"));
-            }
-            if !no_graph {
-                candidate_outputs.push(out_dir.join("rating_curves.csv"));
-                candidate_outputs.push(out_dir.join("connectivity_graph.graphml"));
-                candidate_outputs.push(out_dir.join("connectivity_graph.json"));
-            }
-            if routing_mode == RoutingMode::FillSpillMerge {
-                candidate_outputs.push(out_dir.join("fsm_basins.csv"));
-                candidate_outputs.push(out_dir.join("fsm_hydrograph.csv"));
-            }
-            if let Some(ref hdir) = hazard_dir {
-                candidate_outputs.push(hdir.join("max_depth.tif"));
-                candidate_outputs.push(hdir.join("wse.tif"));
-                candidate_outputs.push(hdir.join("duration_h.tif"));
-            }
-            if fsm_recession.is_some() {
-                candidate_outputs.push(out_dir.join("fsm_recession_drain_time.tif"));
-                candidate_outputs.push(out_dir.join("fsm_recession_curve.csv"));
-            }
-            if fsm_attenuation.is_some() {
-                candidate_outputs.push(out_dir.join("fsm_hydrograph_attenuated.csv"));
-            }
-            if let Some(ref cfg_path) = config {
-                for cand in &candidate_outputs {
-                    ensure_no_cli_path_collision(cfg_path, cand)?;
-                }
-            }
-            let _cn_tmp_file;
-            let resolved_runoff_coeff = if let Some(cn_path) = curve_number {
-                for cand in &candidate_outputs {
-                    ensure_no_cli_path_collision(&cn_path, cand)?;
-                }
-                let precip_mm = scs_type2_mm.unwrap_or(rain_intensity * duration * 10.0);
-                let cn_arr = load_raster::<f64>(&cn_path, None)?;
-                let rc_arr = scs_curve_number_runoff(&cn_arr, precip_mm)?;
-                let tmp = tempfile::Builder::new()
-                    .prefix("lidar-cn-runoff-")
-                    .suffix(".tif")
-                    .tempfile()?;
-                save_raster(&rc_arr, tmp.path(), Some("scs_curve_number_runoff"), false)?;
-                let tmp_path = tmp.path().to_path_buf();
-                _cn_tmp_file = Some(tmp);
-                Some(tmp_path)
-            } else if let Some(cn_val) = cn {
-                let precip_mm = scs_type2_mm.unwrap_or(rain_intensity * duration * 10.0);
-                let rc_arr = uniform_runoff_coeff_raster_for_cn(&input, cn_val, precip_mm)?;
-                let tmp = tempfile::Builder::new()
-                    .prefix("lidar-cn-scalar-")
-                    .suffix(".tif")
-                    .tempfile()?;
-                save_raster(&rc_arr, tmp.path(), Some("scs_curve_number_runoff"), false)?;
-                let tmp_path = tmp.path().to_path_buf();
-                _cn_tmp_file = Some(tmp);
-                Some(tmp_path)
-            } else {
-                _cn_tmp_file = None;
-                runoff_coeff
-            };
-            let opts = RunPipelineOptions {
-                kernel_size: kernel,
-                breach,
-                culverts_vector: culverts,
-                delineation_method: delineation_method.into(),
-                simulation: SimulateInundationOptions {
-                    min_size,
-                    min_depth,
-                    interval,
-                    rain_intensity_cm_h: rain_intensity,
-                    rain_duration_h: duration,
-                    time_step_h: time_step,
-                    compress,
-                },
-                routing: routing_mode,
-                runoff_coeff_path: resolved_runoff_coeff,
-                infiltration_path: infiltration,
-                antecedent_depth_path: antecedent_depth,
-                hyetograph,
-                green_ampt,
-                fsm_hazard_dir: hazard_dir,
-                fsm_recession,
-                fsm_attenuation,
-                stream_vector: streams,
-                use_f32,
-                save_rasters: !no_rasters,
-                export_vectors: !no_vectors,
-                export_graph: !no_graph,
-                ..Default::default()
-            };
-            let control = make_progress_control(verbosity);
-            let res = run_pipeline_with_control(&input, &out_dir, &opts, &control)?;
-            if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| lidar::Error::Algorithm(e.to_string()))?;
-                if let Some(obj) = val.as_object_mut() {
-                    if let (Some(md), Some(wse), Some(dur)) = (
-                        res.fsm_hazard_max_depth_tif.as_ref(),
-                        res.fsm_hazard_wse_tif.as_ref(),
-                        res.fsm_hazard_duration_tif.as_ref(),
-                    ) {
-                        obj.insert(
-                            "fsm_hazard_rasters".into(),
-                            json!({
-                                "max_depth": md,
-                                "wse": wse,
-                                "duration_h": dur,
-                            }),
-                        );
-                    }
-                    if let (Some(dt), Some(rc)) = (
-                        res.fsm_recession_drain_time_tif.as_ref(),
-                        res.fsm_recession_curve_csv.as_ref(),
-                    ) {
-                        obj.insert(
-                            "fsm_recession".into(),
-                            json!({
-                                "drain_time_tif": dt,
-                                "recession_curve_csv": rc,
-                            }),
-                        );
-                    }
-                }
-                print_json(&val)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Pipeline complete: {} nested depression(s) across {} sink region(s) (max level = {}), {} spill path(s)",
-                    res.num_depressions, res.num_sink_regions, res.max_level, res.num_spill_paths
-                );
-                println!("  depressions CSV:  {}", res.depressions_csv.display());
-                if let Some(ref p) = res.depressions_gpkg {
-                    println!("  depressions GPKG: {}", p.display());
-                }
-                if let Some(ref p) = res.spill_paths_gpkg {
-                    println!("  spill paths GPKG: {}", p.display());
-                }
-                if let Some(ref p) = res.rating_curves_csv {
-                    println!("  rating curves:    {}", p.display());
-                }
-                if let Some(ref p) = res.connectivity_graph_json {
-                    println!("  graph JSON:       {}", p.display());
-                }
-                if let Some(ref p) = res.connectivity_graphml {
-                    println!("  graph GraphML:    {}", p.display());
-                }
-                println!("  inundation curve: {}", res.inundation_csv.display());
-                if let Some(ref p) = res.fsm_basins_csv {
-                    println!("  FSM basins CSV:   {}", p.display());
-                }
-                if let (Some(md), Some(wse), Some(dur)) = (
-                    res.fsm_hazard_max_depth_tif.as_ref(),
-                    res.fsm_hazard_wse_tif.as_ref(),
-                    res.fsm_hazard_duration_tif.as_ref(),
-                ) {
-                    println!("  FSM max depth:    {}", md.display());
-                    println!("  FSM WSE:          {}", wse.display());
-                    println!("  FSM duration:     {}", dur.display());
-                }
-                if let (Some(dt), Some(rc)) = (
-                    res.fsm_recession_drain_time_tif.as_ref(),
-                    res.fsm_recession_curve_csv.as_ref(),
-                ) {
-                    println!("  FSM drain time:   {}", dt.display());
-                    println!("  FSM recession:    {}", rc.display());
-                }
-                if let Some(ref att) = res.fsm_hydrograph_attenuated_csv {
-                    println!("  FSM attenuated:   {}", att.display());
-                }
-                if let Some(ref mb) = res.fsm_mass_balance {
-                    println!(
-                        "  FSM mass balance ({:.2} h): runoff={:.2} m³, stored={:.2} m³, infil={:.2} m³, outflow={:.2} m³, err={:.2e} m³",
-                        mb.duration_h,
-                        mb.total_runoff_m3,
-                        mb.total_stored_m3,
-                        mb.total_infiltration_m3,
-                        mb.total_boundary_outflow_m3,
-                        mb.mass_balance_error_m3,
-                    );
-                }
-                println!("  summary JSON:     {}", res.summary_json.display());
-            }
-        }
-        Commands::TiledDepressions(args) => {
-            let TiledDepressionsArgs {
-                input,
-                out_dir,
-                tile_size,
-                overlap,
-                kernel,
-                min_size,
-                min_depth,
-                interval,
-                topology,
-                delineation_method,
-                write_rasters,
-                write_gpkg,
-                breach_mode,
-                breach_max_depth,
-                breach_max_length,
-                breach_fill_remaining,
-                compress,
-                use_f64,
-                use_f32: _,
-                json,
-            } = *args;
-            if breach_max_length.is_some() && breach_max_depth.is_none() && breach_mode.is_none() {
-                return Err(lidar::Error::InvalidArgument(
-                    "--breach-max-length requires --breach-max-depth or --breach-mode".into(),
-                ));
-            }
-            let breach = if breach_mode.is_some() || breach_max_depth.is_some() {
-                let mode: BreachMode = breach_mode.map(Into::into).unwrap_or(BreachMode::Selective);
-                let md_arg = breach_max_depth.filter(|&md| md != 0.0);
-                let mut b_opts = BreachOptions::for_mode(mode, md_arg, breach_max_length);
-                if breach_max_depth == Some(0.0) {
-                    b_opts.max_depth = None;
-                }
-                if breach_max_length == Some(0) {
-                    b_opts.max_length = None;
-                }
-                b_opts.fill_remaining = breach_fill_remaining;
-                Some(b_opts)
-            } else if breach_fill_remaining {
-                return Err(lidar::Error::InvalidArgument(
-                    "--breach-fill-remaining requires --breach-mode or --breach-max-depth".into(),
-                ));
-            } else {
-                None
-            };
-            let opts = TiledDelineationOptions {
-                tile_size,
-                overlap,
-                kernel_size: kernel,
-                min_size,
-                min_depth,
-                interval,
-                topology: topology.into(),
-                use_f32: !use_f64,
-                delineation_method: delineation_method.into(),
-            };
-            let out_opts = TiledOutputOptions {
-                write_rasters,
-                write_gpkg,
-                breach,
-                compress,
-                ..Default::default()
-            };
-            let control = make_progress_control(verbosity);
-            let res = delineate_depressions_tiled_with_control(
-                &input, &out_dir, &opts, &out_opts, &control,
-            )?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Tiled delineation complete across {} tile(s): {} nested depression(s), max level = {}",
-                    res.num_tiles,
-                    res.depressions.len(),
-                    res.max_level
-                );
-                println!("  csv: {}", res.csv_path.display());
-            }
-        }
-        Commands::ExportFrames(args) => {
-            let ExportFramesArgs {
-                dem,
-                fill_time,
-                out_dir,
-                num_steps,
-                time_step,
-                rain_intensity,
-                water_alpha,
-                max_dim,
-                scale_bar,
-                legend,
-                azimuth,
-                elevation,
-                json,
-            } = *args;
-            let dem_arr = load_raster::<f64>(&dem, None)?;
-            let ft_arr = load_raster::<f64>(&fill_time, None)?;
-            let opts = AnimateInundationOptions {
-                water_alpha,
-                max_dimension: max_dim,
-                time_step_h: Some(time_step),
-                rain_intensity_cm_h: rain_intensity,
-                show_scale_bar: scale_bar,
-                show_legend: legend,
-                hillshade: HillshadeOptions {
-                    azimuth_deg: azimuth,
-                    elevation_deg: elevation,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let paths = export_inundation_frames_png(
-                &dem_arr,
-                &ft_arr,
-                num_steps,
-                time_step,
-                &[],
-                &out_dir,
-                &opts,
-            )?;
-            if json {
-                print_json(&json!({
-                    "out_dir": out_dir,
-                    "frame_count": paths.len(),
-                    "frames": paths,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Exported {} PNG frame(s) to {}",
-                    paths.len(),
-                    out_dir.display()
-                );
-            }
-        }
-        Commands::DelineateCatchments {
-            dem,
-            sink,
-            out_dir,
-            compress,
-            json,
-        } => {
-            let res = delineate_catchments(
-                &dem,
-                &sink,
-                &out_dir,
-                &DelineateCatchmentsOptions { compress },
-            )?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Delineated {} catchment(s):\n  watershed: {}\n  vector:    {}\n  csv:       {}",
-                    res.records.len(),
-                    res.watershed_path.display(),
-                    res.vector_path.display(),
-                    res.csv_path.display(),
-                );
-            }
-        }
-        Commands::DelineateFlowPaths {
-            dem_filled,
-            sink,
-            output,
-            rain_intensity,
-            refined_dem,
-            json,
-        } => {
-            let res = delineate_flow_paths(
-                &dem_filled,
-                &sink,
-                &output,
-                &DelineateFlowPathsOptions {
-                    rain_intensity_cm_h: rain_intensity,
-                    refined_dem,
-                },
-            )?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Delineated {} flow path(s):\n  vector: {}\n  csv:    {}",
-                    res.records.len(),
-                    res.flowpath_vector_path.display(),
-                    res.csv_path.display(),
-                );
-            }
-        }
-        Commands::CatchmentHierarchy {
-            dem,
-            level_dir,
-            output,
-            compress,
-            json,
-        } => {
-            let res = delineate_catchment_hierarchy(
-                &dem,
-                &level_dir,
-                &output,
-                &CatchmentHierarchyOptions { compress },
-            )?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Delineated catchment hierarchy ({} feature(s) across {} level(s)):\n  raster: {}\n  merged: {}\n  csv:    {}",
-                    res.records.len(),
-                    res.level_shapefiles.len(),
-                    res.catchment_raster_path.display(),
-                    res.merged_shapefile_path.display(),
-                    res.csv_path.display(),
-                );
-            }
-        }
-        Commands::SimulateInundation(args) => {
-            let SimulateInundationArgs {
-                sink,
-                catchment,
-                out_dir,
-                min_size,
-                min_depth,
-                interval,
-                rain_intensity,
-                duration,
-                time_step,
-                routing,
-                dem,
-                scs_type2_mm,
-                runoff_coeff,
-                infiltration,
-                antecedent_depth,
-                compress,
-                json,
-            } = *args;
-            let duration = duration.unwrap_or(if scs_type2_mm.is_some() { 24.0 } else { 50.0 });
-            let routing_mode: RoutingMode = routing.into();
-            let opts = SimulateInundationOptions {
-                min_size,
-                min_depth,
-                interval,
-                rain_intensity_cm_h: rain_intensity,
-                rain_duration_h: duration,
-                time_step_h: time_step,
-                compress,
-            };
-            let has_advanced = routing_mode == RoutingMode::FillSpillMerge
-                || scs_type2_mm.is_some()
-                || runoff_coeff.is_some()
-                || infiltration.is_some()
-                || antecedent_depth.is_some()
-                || dem.is_some();
-
-            if !has_advanced {
-                let res = simulate_inundation(&sink, &catchment, &out_dir, &opts)?;
-                if json {
-                    let adv = lidar::SimulateInundationAdvancedResult {
-                        simulation: res,
-                        routing: RoutingMode::Static,
-                        fsm_basins_csv: None,
-                        fsm_mass_balance: None,
-                    };
-                    print_json(&adv)?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Simulated {} timestep(s) across {} region(s):\n  fill_time: {}\n  summary:   {}",
-                        res.steps.len(),
-                        res.num_regions,
-                        res.fill_time_path.display(),
-                        res.summary_csv_path.display(),
-                    );
-                }
-            } else {
-                let adv_opts = SimulateInundationAdvancedOptions {
-                    simulation: opts,
-                    routing: routing_mode,
-                    dem_path: dem,
-                    scs_type2_mm,
-                    runoff_coeff: runoff_coeff
-                        .as_deref()
-                        .map(ForcingInput::parse_spec)
-                        .transpose()?,
-                    infiltration_cm_h: infiltration
-                        .as_deref()
-                        .map(ForcingInput::parse_spec)
-                        .transpose()?,
-                    antecedent_depth: antecedent_depth
-                        .as_deref()
-                        .map(ForcingInput::parse_spec)
-                        .transpose()?,
-                };
-                let adv = simulate_inundation_advanced(&sink, &catchment, &out_dir, &adv_opts)?;
-                if json {
-                    print_json(&adv)?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Simulated {} timestep(s) across {} region(s):\n  fill_time: {}\n  summary:   {}",
-                        adv.simulation.steps.len(),
-                        adv.simulation.num_regions,
-                        adv.simulation.fill_time_path.display(),
-                        adv.simulation.summary_csv_path.display(),
-                    );
-                    if let Some(ref p) = adv.fsm_basins_csv {
-                        println!("  fsm_csv:   {}", p.display());
-                    }
-                    if let Some(ref mb) = adv.fsm_mass_balance {
-                        println!(
-                            "  FSM mass balance ({:.2} h): runoff={:.2} m³, stored={:.2} m³, infil={:.2} m³, outflow={:.2} m³, err={:.2e} m³",
-                            mb.duration_h,
-                            mb.total_runoff_m3,
-                            mb.total_stored_m3,
-                            mb.total_infiltration_m3,
-                            mb.total_boundary_outflow_m3,
-                            mb.mass_balance_error_m3,
-                        );
-                    }
-                }
-            }
-        }
-        Commands::AnimateInundation(args) => {
-            let AnimateInundationArgs {
-                dem,
-                flood_dir,
-                output,
-                delay_ms,
-                no_ping_pong,
-                loops,
-                water_alpha,
-                max_dim,
-                time_step,
-                rain_intensity,
-                azimuth,
-                elevation,
-                scale_bar,
-                legend,
-                json,
-            } = *args;
-            let opts = AnimateInundationOptions {
-                frame_delay_ms: delay_ms,
-                ping_pong: !no_ping_pong,
-                loops,
-                water_alpha,
-                max_dimension: max_dim,
-                time_step_h: Some(time_step),
-                rain_intensity_cm_h: rain_intensity,
-                show_scale_bar: scale_bar,
-                show_legend: legend,
-                hillshade: HillshadeOptions {
-                    azimuth_deg: azimuth,
-                    elevation_deg: elevation,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let res = animate_inundation(&dem, &flood_dir, &output, &opts)?;
-            if json {
-                print_json(&res)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Rendered {} frame(s) ({}x{}) to {}",
-                    res.frame_count,
-                    res.width,
-                    res.height,
-                    res.gif_path.display(),
-                );
-            }
-        }
+        cmd @ (Commands::MeanFilter { .. }
+        | Commands::MedianFilter { .. }
+        | Commands::GaussianFilter { .. }
+        | Commands::BilateralFilter { .. }
+        | Commands::FeaturePreservingSmoothing { .. }
+        | Commands::Dinf { .. }
+        | Commands::Mfd { .. }
+        | Commands::Twi { .. }
+        | Commands::Hand { .. }
+        | Commands::BurnStreams { .. }
+        | Commands::FlipDem { .. }
+        | Commands::BreachDepressions { .. }
+        | Commands::BurnCulverts { .. }
+        | Commands::SynthesizeCulverts { .. }) => cmd_filters::run(cmd, verbosity)?,
+        cmd @ (Commands::Polygonize { .. }
+        | Commands::Mosaic { .. }
+        | Commands::Reproject { .. }
+        | Commands::Resample { .. }
+        | Commands::Clip { .. }
+        | Commands::ToCog { .. }
+        | Commands::AddCrs { .. }
+        | Commands::JoinTables { .. }
+        | Commands::CsvToVector { .. }
+        | Commands::Preview(..)
+        | Commands::Info { .. }) => cmd_raster_ops::run(cmd, verbosity)?,
+        cmd @ (Commands::ConvertLidar { .. }
+        | Commands::ClassifyGround { .. }
+        | Commands::LidarToDsm(..)
+        | Commands::LidarToDtm(..)
+        | Commands::LidarToChm(..)) => cmd_pointcloud::run(cmd, verbosity, max_runtime_secs)?,
         #[cfg(feature = "download")]
-        Commands::Download(args) => {
-            let DownloadArgs {
-                out_dir,
-                bbox,
-                huc,
-                region,
-                datasets,
-                dem_product,
-                wbd_level,
-                tile_cache,
-                no_deduplicate,
-                no_mosaic,
-                no_clip,
-                culvert_half_length,
-                culvert_snap_distance,
-                max_products,
-                transportation_layers,
-                timeout_secs,
-                max_retries,
-                oid_chunk_size,
-                overwrite,
-                dry_run,
-                json,
-            } = *args;
-            let reg = match (bbox, huc, region) {
-                (Some(bb), None, None) => Region::Bbox(bb.parse::<Bbox>()?),
-                (None, Some(code), None) => Region::Huc(Region::validate_huc(&code)?),
-                (None, None, Some(path)) => Region::VectorFile(path),
-                _ => {
-                    return Err(lidar::Error::InvalidArgument(
-                        "specify exactly one region selector: --bbox, --huc, or --region".into(),
-                    ));
-                }
-            };
-            let defaults = DownloadOptions::default();
-            let parsed_layers = transportation_layers
-                .as_deref()
-                .map(parse_u32_list)
-                .transpose()?;
-            let dl_opts = DownloadOptions {
-                timeout_secs: timeout_secs.unwrap_or(defaults.timeout_secs),
-                max_retries: max_retries.unwrap_or(defaults.max_retries),
-                oid_chunk_size: oid_chunk_size.unwrap_or(defaults.oid_chunk_size),
-                overwrite,
-                tile_cache_dir: tile_cache,
-                dem_product: dem_product.parse::<DemProduct>()?,
-                wbd_level: wbd_level.parse::<WbdLevel>()?,
-                deduplicate_tiles: !no_deduplicate,
-                mosaic_dem: !no_mosaic,
-                clip_to_region: !no_clip,
-                max_products: max_products.unwrap_or(defaults.max_products),
-                culvert_half_length_m: culvert_half_length,
-                culvert_snap_distance_m: culvert_snap_distance,
-                transportation_layers: parsed_layers.unwrap_or(defaults.transportation_layers),
-            };
-            if dry_run {
-                let items = query_3dep_products(&reg, &dl_opts)?;
-                if json {
-                    print_json(&items)?;
-                } else if !verbosity.is_quiet() {
-                    let total_mb: f64 =
-                        items.iter().filter_map(|i| i.size_bytes).sum::<u64>() as f64 / 1e6;
-                    println!(
-                        "Found {} USGS 3DEP '{}' product(s) (~{total_mb:.1} MB total):",
-                        items.len(),
-                        dl_opts.dem_product.tnm_dataset_name()
-                    );
-                    for it in &items {
-                        let mb = it.size_bytes.map_or(0.0, |b| b as f64 / 1e6);
-                        println!(
-                            "  {} | {} | {:.1} MB | {}",
-                            it.grid_key, it.publication_date, mb, it.title
-                        );
-                    }
-                }
-            } else {
-                let ds_list = parse_dataset_list(&datasets)?;
-                let bundle_opts = FederalBundleOptions {
-                    datasets: ds_list,
-                    download: dl_opts,
-                };
-                let res = download_federal_data(&reg, &out_dir, &bundle_opts)?;
-                if json {
-                    print_json(&res)?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Downloaded federal data into {} (bbox: {}):",
-                        out_dir.display(),
-                        res.region_bbox.to_csv_string()
-                    );
-                    if let Some(ref p) = res.wbd_path {
-                        println!("  WBD:      {} ({} feature(s))", p.display(), res.wbd_count);
-                    }
-                    if !res.dem_tiles.is_empty() {
-                        println!("  3DEP:     {} tile(s)", res.dem_tiles.len());
-                    }
-                    if let Some(ref p) = res.dem_mosaic_path {
-                        println!("  DEM:      {}", p.display());
-                    }
-                    if let Some(ref p) = res.nhd_path {
-                        println!(
-                            "  NHD:      {} ({} flowline(s))",
-                            p.display(),
-                            res.nhd_count
-                        );
-                    }
-                    if let Some(ref p) = res.nwi_path {
-                        println!("  NWI:      {} ({} polygon(s))", p.display(), res.nwi_count);
-                    }
-                    if let Some(ref p) = res.roads_path {
-                        println!(
-                            "  Roads:    {} ({} segment(s))",
-                            p.display(),
-                            res.roads_count
-                        );
-                    }
-                    if let Some(ref p) = res.culverts_path {
-                        println!(
-                            "  Culverts: {} ({} crossing(s))",
-                            p.display(),
-                            res.culverts_count
-                        );
-                    }
-                    if let Some(ref p) = res.noaa_atlas14_path {
-                        let d100 = res
-                            .noaa_atlas14
-                            .as_ref()
-                            .and_then(|t| t.depth_mm("24-hr", 100))
-                            .map_or_else(|| "n/a".into(), |v| format!("{v:.1} mm"));
-                        println!("  NOAA 14:  {} (24-hr 100-yr = {d100})", p.display());
-                    }
-                    println!("  Manifest: {}", res.manifest_path.display());
-                }
-            }
-        }
+        cmd @ Commands::StreamLidar(..) => cmd_pointcloud::run(cmd, verbosity, max_runtime_secs)?,
+        cmd @ (Commands::MergeTree { .. }
+        | Commands::ExtractSinks { .. }
+        | Commands::DelineateDepressions { .. }
+        | Commands::DelineateMounts { .. }
+        | Commands::ClassifyArtifacts(..)
+        | Commands::Pipeline(..)
+        | Commands::TiledDepressions(..)
+        | Commands::ExportFrames(..)
+        | Commands::DelineateCatchments { .. }
+        | Commands::DelineateFlowPaths { .. }
+        | Commands::CatchmentHierarchy { .. }
+        | Commands::SimulateInundation(..)
+        | Commands::AnimateInundation(..)
+        | Commands::CnToRunoff { .. }
+        | Commands::RatingCurves { .. }
+        | Commands::ConnectivityGraph(..)) => cmd_hydrology::run(cmd, verbosity, max_runtime_secs)?,
         #[cfg(feature = "download")]
-        Commands::NoaaAtlas14 {
-            lat,
-            lon,
-            output,
-            timeout_secs,
-            max_retries,
-            overwrite,
-            json,
-        } => {
-            let defaults = DownloadOptions::default();
-            let dl_opts = DownloadOptions {
-                timeout_secs: timeout_secs.unwrap_or(defaults.timeout_secs),
-                max_retries: max_retries.unwrap_or(defaults.max_retries),
-                overwrite,
-                ..defaults
-            };
-            let table = fetch_noaa_atlas14(lat, lon, output.as_deref(), &dl_opts)?;
-            if json {
-                print_json(&table)?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "NOAA Atlas 14 PDS precipitation depths ({}) at lat={:.4}, lon={:.4}:",
-                    table.units, table.lat, table.lon
-                );
-                for ari in [2u32, 10, 25, 100] {
-                    if let Some(mm) = table.depth_mm("24-hr", ari) {
-                        println!("  24-hr {ari:>3}-yr: {mm:.1} mm");
-                    }
-                }
-                if let Some(ref p) = output {
-                    println!("  saved: {}", p.display());
-                }
-            }
-        }
-        Commands::SynthesizeCulverts {
-            streams,
-            roads,
-            output,
-            half_length,
-            snap_distance,
-            crs,
-            json,
-        } => {
-            let opts = SynthesizeCulvertsOptions {
-                half_length_m: half_length,
-                snap_distance_m: snap_distance,
-                target_crs: crs,
-                ..Default::default()
-            };
-            let n = synthesize_culverts(&streams, &roads, &output, &opts)?;
-            if json {
-                print_json(&json!({
-                    "output": output,
-                    "crossing_count": n,
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Synthesized {n} culvert crossing(s) to {}",
-                    output.display()
-                );
-            }
-        }
-        Commands::Preview(args) => {
-            let PreviewArgs {
-                dem,
-                output,
-                fill_time,
-                hour,
-                depth,
-                max_dim,
-                water_alpha,
-                scale_bar,
-                legend,
-                azimuth,
-                elevation,
-                json,
-            } = *args;
-            let out_path = output.ok_or_else(|| {
-                lidar::Error::InvalidArgument(
-                    "output path (-o / --output) is required on the command line (in MCP mode, omit -o to receive inline image content)"
-                        .into(),
-                )
-            })?;
-            for input_path in [Some(dem.as_path()), fill_time.as_deref(), depth.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                ensure_no_cli_path_collision(input_path, &out_path)?;
-            }
-            if let Some(h) = hour
-                && (!h.is_finite() || h < 0.0)
-            {
-                return Err(lidar::Error::InvalidArgument(format!(
-                    "--hour must be finite and >= 0, got {h}"
-                )));
-            }
-            let allow_overview = max_dim > 0 && fill_time.is_none() && depth.is_none();
-            let dem_arr = load_dem_for_preview(&dem, max_dim, allow_overview)?;
-            let opts = AnimateInundationOptions {
-                water_alpha,
-                max_dimension: if max_dim == 0 { None } else { Some(max_dim) },
-                show_scale_bar: scale_bar,
-                show_legend: legend,
-                hillshade: HillshadeOptions {
-                    azimuth_deg: azimuth,
-                    elevation_deg: elevation,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let png_bytes = if let Some(ft_path) = fill_time {
-                let ft_arr = load_raster::<f64>(&ft_path, None)?;
-                let ft_nd = ft_arr.no_data();
-                let max_ft = ft_arr
-                    .data()
-                    .iter()
-                    .copied()
-                    .filter(|&v| v.is_finite() && v >= 0.0 && !v.rd_eq(ft_nd))
-                    .fold(0.0f64, f64::max);
-                let t_hours = hour.unwrap_or(if max_ft > 0.0 { max_ft } else { 1.0 });
-                let progress = if max_ft > 0.0 {
-                    (t_hours / max_ft).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                render_inundation_frame_png_bytes(&dem_arr, &ft_arr, t_hours, progress, &[], &opts)?
-            } else if let Some(depth_path) = depth {
-                let depth_arr = load_raster::<f64>(&depth_path, None)?;
-                render_dem_preview_png_bytes(&dem_arr, Some(&depth_arr), &opts)?
-            } else {
-                render_dem_preview_png_bytes(&dem_arr, None, &opts)?
-            };
-            if let Some(parent) = out_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&out_path, &png_bytes)?;
-            if json {
-                print_json(&json!({
-                    "output": out_path,
-                    "bytes": png_bytes.len(),
-                }))?;
-            } else if !verbosity.is_quiet() {
-                println!(
-                    "Rendered preview PNG ({} bytes) to {}",
-                    png_bytes.len(),
-                    out_path.display()
-                );
-            }
-        }
-        Commands::Info { input, stats, json } => {
-            let p_str = input.to_str().ok_or_else(|| {
-                lidar::Error::InvalidArgument(format!("non-UTF-8 path: {}", input.display()))
-            })?;
-            let opts = terrio::info::InfoOptions {
-                statistics: stats,
-                ..Default::default()
-            };
-            let report = terrio::info::info_path(p_str, &opts)?;
-            if json {
-                print_json(&report)?;
-            } else {
-                println!("{}", report.to_text());
-            }
-        }
-        Commands::CnToRunoff {
-            cn,
-            cn_raster,
-            precip_mm,
-            ia_ratio,
-            output,
-            json,
-        } => {
-            if let Some(cn_val) = cn {
-                if output.is_some() {
-                    return Err(lidar::Error::InvalidArgument(
-                        "--output is only supported with --cn-raster (scalar --cn prints to stdout)"
-                            .into(),
-                    ));
-                }
-                let (runoff_mm, runoff_coeff) =
-                    scs_curve_number_runoff_scalar(cn_val, precip_mm, ia_ratio)?;
-                let s_mm = 25_400.0 / cn_val - 254.0;
-                let ia_mm = ia_ratio * s_mm;
-                if json {
-                    print_json(&json!({
-                        "cn": cn_val,
-                        "precip_mm": precip_mm,
-                        "ia_ratio": ia_ratio,
-                        "retention_s_mm": s_mm,
-                        "initial_abstraction_mm": ia_mm,
-                        "runoff_mm": runoff_mm,
-                        "runoff_coeff": runoff_coeff,
-                    }))?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "CN={cn_val:.2}, P={precip_mm:.2} mm (Ia/S={ia_ratio:.2}): S={s_mm:.2} mm, Ia={ia_mm:.2} mm, Q={runoff_mm:.4} mm, C={runoff_coeff:.6}"
-                    );
-                }
-            } else if let Some(cn_path) = cn_raster {
-                let out_path = output.ok_or_else(|| {
-                    lidar::Error::InvalidArgument(
-                        "--output is required when --cn-raster is provided".into(),
-                    )
-                })?;
-                ensure_no_cli_path_collision(&cn_path, &out_path)?;
-                let cn_arr = load_raster::<f64>(&cn_path, None)?;
-                let rc_arr = scs_curve_number_runoff_with_ia(&cn_arr, precip_mm, ia_ratio)?;
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                save_raster(&rc_arr, &out_path, Some("scs_curve_number_runoff"), false)?;
-                let nd = rc_arr.no_data();
-                let mut sum = 0.0f64;
-                let mut valid_cells = 0usize;
-                for &v in rc_arr.data() {
-                    if v.is_finite() && !v.rd_eq(nd) {
-                        sum += v;
-                        valid_cells += 1;
-                    }
-                }
-                let mean_rc = if valid_cells > 0 {
-                    sum / valid_cells as f64
-                } else {
-                    0.0
-                };
-                if json {
-                    print_json(&json!({
-                        "input": cn_path,
-                        "output": out_path,
-                        "precip_mm": precip_mm,
-                        "ia_ratio": ia_ratio,
-                        "valid_cells": valid_cells,
-                        "mean_runoff_coeff": mean_rc,
-                    }))?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Saved runoff-coefficient raster to {} ({valid_cells} valid cells, mean C={mean_rc:.4})",
-                        out_path.display()
-                    );
-                }
-            }
-        }
-        Commands::RatingCurves {
-            input,
-            output,
-            is_sink,
-            kernel,
-            min_size,
-            min_depth,
-            interval,
-            curve_interval,
-            topology,
-            delineation_method,
-            json,
-        } => {
-            if let Some(ref out_path) = output {
-                ensure_no_cli_path_collision(&input, out_path)?;
-            }
-            let (num_depressions, points) = compute_rating_curves_from_dem(
-                &input,
-                &RatingCurvesFromDemOptions {
-                    is_sink,
-                    kernel_size: kernel,
-                    min_size,
-                    min_depth,
-                    interval,
-                    curve_interval,
-                    topology: topology.into(),
-                    delineation_method: delineation_method.into(),
-                },
-            )?;
-            if let Some(out_path) = output {
-                write_rating_curves_csv(&points, &out_path)?;
-                if json {
-                    print_json(&json!({
-                        "output": out_path,
-                        "num_depressions": num_depressions,
-                        "num_points": points.len(),
-                    }))?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Wrote {} rating curve sample(s) across {} depression(s) to {}",
-                        points.len(),
-                        num_depressions,
-                        out_path.display()
-                    );
-                }
-            } else if json {
-                print_json(&json!({
-                    "num_depressions": num_depressions,
-                    "num_points": points.len(),
-                    "points": points,
-                }))?;
-            } else {
-                print!("{}", rating_curves_to_csv_string(&points));
-            }
-        }
-        Commands::ConnectivityGraph(args) => {
-            let ConnectivityGraphArgs {
-                input,
-                output,
-                format,
-                kernel,
-                min_size,
-                min_depth,
-                interval,
-                delineation_method,
-                rain_intensity,
-                duration,
-                time_step,
-                routing,
-                streams,
-                json,
-            } = *args;
-            if let Some(ref out_path) = output {
-                ensure_no_cli_path_collision(&input, out_path)?;
-                if let Some(ref streams_path) = streams {
-                    ensure_no_cli_path_collision(streams_path, out_path)?;
-                }
-            }
-            let dem = load_raster::<f64>(&input, None)?;
-            let control = make_progress_control(verbosity);
-            let pipe = run_full_pipeline_in_memory_with_control(
-                &dem,
-                &InMemoryFullPipelineOptions {
-                    kernel_size: kernel,
-                    delineation_method: delineation_method.into(),
-                    simulation: SimulateInundationOptions {
-                        min_size,
-                        min_depth,
-                        interval,
-                        rain_intensity_cm_h: rain_intensity,
-                        rain_duration_h: duration,
-                        time_step_h: time_step,
-                        compress: false,
-                    },
-                    routing: routing.into(),
-                    stream_vector: streams.as_deref(),
-                    ..Default::default()
-                },
-                &control,
-            )?;
-            let graph = pipe.connectivity_graph;
-            if let Some(out_path) = output {
-                let fmt = format.unwrap_or_else(|| CliGraphFormat::infer_from_path(&out_path));
-                match fmt {
-                    CliGraphFormat::Json => write_connectivity_graph_json(&graph, &out_path)?,
-                    CliGraphFormat::Graphml => write_connectivity_graphml(&graph, &out_path)?,
-                    CliGraphFormat::Csv => write_connectivity_graph_edges_csv(&graph, &out_path)?,
-                }
-                if json {
-                    print_json(&json!({
-                        "output": out_path,
-                        "format": fmt.as_str(),
-                        "num_nodes": graph.nodes.len(),
-                        "num_edges": graph.edges.len(),
-                    }))?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Wrote connectivity graph ({} node(s), {} edge(s), {}) to {}",
-                        graph.nodes.len(),
-                        graph.edges.len(),
-                        fmt.as_str(),
-                        out_path.display()
-                    );
-                }
-            } else {
-                if json && matches!(format, Some(CliGraphFormat::Graphml | CliGraphFormat::Csv)) {
-                    return Err(lidar::Error::InvalidArgument(
-                        "--json conflicts with --format graphml/csv when writing to stdout; pass -o FILE to write that format and emit a JSON summary"
-                            .into(),
-                    ));
-                }
-                let fmt = if json {
-                    CliGraphFormat::Json
-                } else {
-                    format.unwrap_or(CliGraphFormat::Json)
-                };
-                match fmt {
-                    CliGraphFormat::Json => print_json(&graph)?,
-                    CliGraphFormat::Graphml => {
-                        print!("{}", connectivity_graph_to_graphml_string(&graph));
-                    }
-                    CliGraphFormat::Csv => {
-                        print!("{}", graph.to_edge_csv());
-                    }
-                }
-            }
+        cmd @ (Commands::Download(..) | Commands::NoaaAtlas14 { .. }) => {
+            cmd_federal::run(cmd, verbosity)?
         }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "lidar", &mut std::io::stdout());
         }
-        Commands::Mcp { allow_dir } => {
+        Commands::Mcp {
+            allow_dir,
+            tool_timeout_secs,
+        } => {
             if std::env::var_os("LIDAR_MCP_TOOL").is_some() {
                 return Err(lidar::Error::InvalidArgument(
                     "refusing to start recursive `lidar mcp` inside an MCP tool subprocess".into(),
                 ));
             }
+            let tool_timeout = tool_timeout_secs
+                .map(|secs| helpers::parse_positive_duration("--tool-timeout-secs", secs))
+                .transpose()?;
             let cmd = match lidar_cmd {
                 Some(c) => c,
                 None => mcp::this_binary()?,
             };
-            mcp::serve_with_allowed_dirs(cmd, allow_dir)?;
+            mcp::serve_with_options(cmd, allow_dir, tool_timeout)?;
         }
     }
 
@@ -4403,42 +1932,6 @@ fn dispatch(
         );
     }
 
-    Ok(())
-}
-
-fn ensure_parent_dir(path: &Path) -> lidar::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-fn ensure_no_cli_path_collision(input: &Path, output: &Path) -> lidar::Result<()> {
-    let resolve = |p: &Path| -> PathBuf {
-        std::fs::canonicalize(p).unwrap_or_else(|_| {
-            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-                let parent_dir = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                std::fs::canonicalize(parent_dir)
-                    .map(|cp| cp.join(name))
-                    .unwrap_or_else(|_| p.to_path_buf())
-            } else {
-                p.to_path_buf()
-            }
-        })
-    };
-    if resolve(input) == resolve(output) {
-        return Err(lidar::Error::InvalidArgument(format!(
-            "output '{}' would overwrite input '{}'",
-            output.display(),
-            input.display()
-        )));
-    }
     Ok(())
 }
 
@@ -4486,7 +1979,7 @@ fn run_as_inner(args: Vec<OsString>, lidar_cmd: Option<Vec<OsString>>) -> i32 {
         return 2;
     }
     let verbosity = Verbosity::from_flags(cli.verbose, cli.quiet);
-    match dispatch(cli.command, lidar_cmd, verbosity) {
+    match dispatch(cli.command, lidar_cmd, verbosity, cli.max_runtime_secs) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
@@ -4498,6 +1991,9 @@ fn run_as_inner(args: Vec<OsString>, lidar_cmd: Option<Vec<OsString>>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lidar::pointcloud::{PointWriteOptions, ReturnKind, write_lidar};
+    use lidar::{image_to_cog, load_raster, save_raster};
+    use serde_json::json;
 
     #[test]
     fn tiled_depressions_defaults_to_f32_and_accepts_f64_or_compat_f32() {

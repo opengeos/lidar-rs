@@ -22,7 +22,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -60,7 +60,7 @@ const INSTRUCTIONS: &str = "lidar-rs performs terrain depression delineation (Wu
 const READ_ONLY: &[&str] = &["info"];
 
 /// Commands that contact external network services.
-const OPEN_WORLD: &[&str] = &["download", "noaa-atlas14"];
+const OPEN_WORLD: &[&str] = &["download", "noaa-atlas14", "stream-lidar"];
 
 /// Maximum number of JSON-RPC requests accepted in a single batch array.
 const MAX_BATCH_SIZE: usize = 128;
@@ -148,6 +148,8 @@ pub struct Server {
     limiter: Arc<ConcurrencyLimiter>,
     /// Optional canonicalized directory allowlist restricting path arguments passed via MCP tools.
     allowed_dirs: Arc<Vec<PathBuf>>,
+    /// Optional per-tool wall-clock execution timeout; timed-out child processes are killed & reaped.
+    tool_timeout: Option<Duration>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -160,8 +162,18 @@ impl Server {
             running: Arc::default(),
             limiter: Arc::new(ConcurrencyLimiter::new(MAX_CONCURRENT_TOOLS)),
             allowed_dirs: Arc::new(Vec::new()),
+            tool_timeout: None,
             workers: Vec::new(),
         }
+    }
+
+    /// Sets an optional per-tool execution timeout.
+    ///
+    /// When a tool exceeds `timeout`, its direct child subprocess is killed and reaped (matching
+    /// the cancellation branch, grandchildren spawned by a wrapper launcher are not killed).
+    pub fn with_tool_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.tool_timeout = timeout;
+        self
     }
 
     /// Restricts path arguments passed via MCP tool calls to reside under one of `allowed_dirs`.
@@ -414,11 +426,12 @@ impl Server {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), cancel.clone());
         debug_assert!(previous.is_none(), "a running call's id was reused");
-        let (lidar, running, limiter, send) = (
+        let (lidar, running, limiter, send, tool_timeout) = (
             self.lidar.clone(),
             self.running.clone(),
             self.limiter.clone(),
             self.send.clone(),
+            self.tool_timeout,
         );
         move || {
             let reply = match limiter.acquire(&cancel) {
@@ -429,7 +442,14 @@ impl Server {
                     } else {
                         let progress = progress_token.map(|tok| (tok, send));
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            call_tool_with_progress(&lidar, &name, args, &cancel, progress)
+                            call_tool_with_progress(
+                                &lidar,
+                                &name,
+                                args,
+                                &cancel,
+                                progress,
+                                tool_timeout,
+                            )
                         }))
                         .map(|r| r.map(|r| json!({"jsonrpc": "2.0", "id": id, "result": r})))
                         .unwrap_or_else(|_| {
@@ -711,11 +731,12 @@ fn call_tool_with_progress(
     args: Vec<OsString>,
     cancel: &AtomicBool,
     progress: Option<(Value, Sender<String>)>,
+    tool_timeout: Option<Duration>,
 ) -> Option<Value> {
     if name == "preview" {
-        return call_preview(lidar, args, cancel, progress);
+        return call_preview(lidar, args, cancel, progress, tool_timeout);
     }
-    call_command(lidar, name, args, cancel, progress)
+    call_command(lidar, name, args, cancel, progress, tool_timeout)
 }
 
 /// Runs `lidar preview` and attaches the generated PNG as MCP `image` content so multimodal
@@ -726,6 +747,7 @@ fn call_preview(
     mut args: Vec<OsString>,
     cancel: &AtomicBool,
     progress: Option<(Value, Sender<String>)>,
+    tool_timeout: Option<Duration>,
 ) -> Option<Value> {
     let failed =
         |text: String| Some(json!({"content": [{"type": "text", "text": text}], "isError": true}));
@@ -812,7 +834,7 @@ fn call_preview(
         }
     };
 
-    let mut result = call_command(lidar, "preview", args, cancel, progress);
+    let mut result = call_command(lidar, "preview", args, cancel, progress, tool_timeout);
     // Attach inline PNG image content only when the caller omitted -o (temporary server output);
     // explicit -o FILE saves to disk and returns the child's text confirmation only.
     if let (Some((path, _dir)), Some(res)) = (
@@ -857,6 +879,7 @@ fn call_preview(
                 }
             }
         }
+        let has_png = png.is_some();
         let mut preview_unavailable = false;
         match png {
             Some(bytes) => {
@@ -877,6 +900,14 @@ fn call_preview(
                 }));
             }
         }
+        if let Some(obj) = res
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+            && obj.get("output").and_then(Value::as_str) == Some(temp_path_str.as_ref())
+        {
+            obj.insert("output".into(), Value::Null);
+            obj.insert("inline_image".into(), Value::Bool(has_png));
+        }
         if preview_unavailable {
             res["isError"] = Value::Bool(true);
         }
@@ -890,56 +921,71 @@ fn call_command(
     args: Vec<OsString>,
     cancel: &AtomicBool,
     progress: Option<(Value, Sender<String>)>,
+    tool_timeout: Option<Duration>,
 ) -> Option<Value> {
-    let (text, failed) = match run_child(lidar, name, args, cancel, progress) {
-        Ok(None) => return None,
-        Ok(Some((status, stdout, stderr))) => {
-            let failed = !status.success();
-            let footer = if failed {
-                let code = status
-                    .code()
-                    .map_or_else(|| "a signal".to_string(), |c| format!("exit code {c}"));
-                format!("\n(lidar {name} failed with {code})")
-            } else {
-                String::new()
-            };
-            let stream_budget = MAX_OUTPUT.saturating_sub(footer.len());
-            // Preserve stderr first so diagnostics are never truncated by large stdout.
-            let stderr_text = clip(
-                String::from_utf8_lossy(&stderr.0).into_owned(),
-                stderr.1,
-                stream_budget,
-            );
-            let sep_len = usize::from(!stderr_text.is_empty());
-            let stdout_budget = stream_budget
-                .saturating_sub(stderr_text.len())
-                .saturating_sub(sep_len);
-            let mut text = if stdout_budget > 0 {
-                clip(
-                    String::from_utf8_lossy(&stdout.0).into_owned(),
-                    stdout.1,
-                    stdout_budget,
-                )
-            } else {
-                String::new()
-            };
-            if !stderr_text.is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
+    let (text, structured, failed) =
+        match run_child(lidar, name, args, cancel, progress, tool_timeout) {
+            Ok(None) => return None,
+            Ok(Some((status, stdout, stderr))) => {
+                let failed = !status.success();
+                let footer = if failed {
+                    let code = status
+                        .code()
+                        .map_or_else(|| "a signal".to_string(), |c| format!("exit code {c}"));
+                    format!("\n(lidar {name} failed with {code})")
+                } else {
+                    String::new()
+                };
+                let structured = if !failed && stdout.0.len() == stdout.1 {
+                    std::str::from_utf8(&stdout.0)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                        .filter(Value::is_object)
+                } else {
+                    None
+                };
+                let stream_budget = MAX_OUTPUT.saturating_sub(footer.len());
+                // Preserve stderr first so diagnostics are never truncated by large stdout.
+                let stderr_text = clip(
+                    String::from_utf8_lossy(&stderr.0).into_owned(),
+                    stderr.1,
+                    stream_budget,
+                );
+                let sep_len = usize::from(!stderr_text.is_empty());
+                let stdout_budget = stream_budget
+                    .saturating_sub(stderr_text.len())
+                    .saturating_sub(sep_len);
+                let mut text = if stdout_budget > 0 {
+                    clip(
+                        String::from_utf8_lossy(&stdout.0).into_owned(),
+                        stdout.1,
+                        stdout_budget,
+                    )
+                } else {
+                    String::new()
+                };
+                if !stderr_text.is_empty() {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&stderr_text);
                 }
-                text.push_str(&stderr_text);
+                if !footer.is_empty() {
+                    text.push_str(&footer);
+                }
+                if text.trim().is_empty() {
+                    text = format!("lidar {name} finished.");
+                }
+                (text, structured, failed)
             }
-            if !footer.is_empty() {
-                text.push_str(&footer);
-            }
-            if text.trim().is_empty() {
-                text = format!("lidar {name} finished.");
-            }
-            (text, failed)
-        }
-        Err(e) => (format!("could not run lidar: {e}"), true),
-    };
-    Some(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => (e.to_string(), None, true),
+            Err(e) => (format!("could not run lidar: {e}"), None, true),
+        };
+    let mut payload = json!({"content": [{"type": "text", "text": text}], "isError": failed});
+    if let Some(sc) = structured {
+        payload["structuredContent"] = sc;
+    }
+    Some(payload)
 }
 
 type BoundedOutput = (Vec<u8>, usize);
@@ -972,6 +1018,7 @@ fn run_child(
     args: Vec<OsString>,
     cancel: &AtomicBool,
     progress: Option<(Value, Sender<String>)>,
+    tool_timeout: Option<Duration>,
 ) -> std::io::Result<Option<(ExitStatus, BoundedOutput, BoundedOutput)>> {
     let (program, before) = lidar
         .split_first()
@@ -988,15 +1035,22 @@ fn run_child(
         cmd.env("LIDAR_MCP_PROGRESS", "1");
     }
     let child = cmd.spawn()?;
+    let started = std::time::Instant::now();
     let mut guard = ChildGuard(Some(child));
     let stdout = read_bounded(guard.as_mut().stdout.take().expect("piped stdout"))?;
+    let progress_gate = Arc::new(Mutex::new(true));
     let stderr = match progress {
         Some((token, send)) => read_stderr_with_progress(
             guard.as_mut().stderr.take().expect("piped stderr"),
             token,
             send,
+            Arc::clone(&progress_gate),
         )?,
         None => read_bounded(guard.as_mut().stderr.take().expect("piped stderr"))?,
+    };
+    let close_progress = || {
+        let mut open = progress_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *open = false;
     };
     let status = loop {
         if let Some(status) = guard.as_mut().try_wait()? {
@@ -1004,23 +1058,58 @@ fn run_child(
             break status;
         }
         if cancel.load(Ordering::Relaxed) {
+            close_progress();
             drop(guard);
             // Do not join stdout/stderr reader threads here: if a launcher left a grandchild
             // holding inherited pipe descriptors, joining would block cancellation and hold
             // the concurrency permit indefinitely.
             return Ok(None);
         }
+        if let Some(limit) = tool_timeout
+            && started.elapsed() >= limit
+        {
+            close_progress();
+            drop(guard);
+            // Same limitation as cancellation above: only the direct child is killed/reaped, so
+            // do not join reader threads in case a wrapper launcher left a grandchild open.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("lidar {name} timed out after {:.1}s", limit.as_secs_f64()),
+            ));
+        }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let joined = |h: JoinHandle<BoundedOutput>| h.join().unwrap_or_default();
-    Ok(Some((status, joined(stdout), joined(stderr))))
+    let collect = |rx: Receiver<BoundedOutput>| -> std::io::Result<BoundedOutput> {
+        if let Some(limit) = tool_timeout {
+            let rem = limit.saturating_sub(started.elapsed());
+            match rx.recv_timeout(rem) {
+                Ok(out) => Ok(out),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    close_progress();
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("lidar {name} timed out after {:.1}s", limit.as_secs_f64()),
+                    ))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(BoundedOutput::default()),
+            }
+        } else {
+            Ok(rx.recv().unwrap_or_default())
+        }
+    };
+    let out_bytes = collect(stdout)?;
+    let err_bytes = collect(stderr)?;
+    close_progress();
+    Ok(Some((status, out_bytes, err_bytes)))
 }
 
 fn read_stderr_with_progress(
     mut r: impl Read + Send + 'static,
     token: Value,
     send: Sender<String>,
-) -> std::io::Result<JoinHandle<BoundedOutput>> {
+    progress_gate: Arc<Mutex<bool>>,
+) -> std::io::Result<Receiver<BoundedOutput>> {
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         // Bound per-line buffering so a child writing a huge newline-free stderr stream
         // cannot grow memory without limit (matching `read_bounded`).
@@ -1058,7 +1147,10 @@ fn read_stderr_with_progress(
                         "method": "notifications/progress",
                         "params": Value::Object(params),
                     });
-                    let _ = send.send(notif.to_string());
+                    let open = progress_gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *open {
+                        let _ = send.send(notif.to_string());
+                    }
                 } else if !line.is_empty() {
                     let room = MAX_OUTPUT.saturating_sub(kept.len());
                     kept.extend_from_slice(&line[..line.len().min(room)]);
@@ -1117,11 +1209,13 @@ fn read_stderr_with_progress(
         if !line.is_empty() {
             flush_line(&mut line, &mut line_overflowed, &mut kept, &mut total);
         }
-        (kept, total)
-    })
+        let _ = tx.send((kept, total));
+    })?;
+    Ok(rx)
 }
 
-fn read_bounded(mut r: impl Read + Send + 'static) -> std::io::Result<JoinHandle<BoundedOutput>> {
+fn read_bounded(mut r: impl Read + Send + 'static) -> std::io::Result<Receiver<BoundedOutput>> {
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         let (mut kept, mut total, mut buf) = (Vec::new(), 0usize, [0u8; 8192]);
         loop {
@@ -1135,8 +1229,9 @@ fn read_bounded(mut r: impl Read + Send + 'static) -> std::io::Result<JoinHandle
             kept.extend_from_slice(&buf[..n.min(room)]);
             total += n;
         }
-        (kept, total)
-    })
+        let _ = tx.send((kept, total));
+    })?;
+    Ok(rx)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1197,11 +1292,12 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
     }
 }
 
-/// Serves MCP over stdin and stdout until EOF, optionally restricting tool path arguments to
-/// reside under one of `allowed_dirs`.
-pub fn serve_with_allowed_dirs(
+/// Serves MCP over stdin and stdout until EOF with optional `--allow-dir` restrictions and an
+/// optional per-tool execution timeout (`tool_timeout`).
+pub fn serve_with_options(
     lidar: Vec<OsString>,
     allowed_dirs: Vec<PathBuf>,
+    tool_timeout: Option<Duration>,
 ) -> std::io::Result<()> {
     let mut canonical_dirs = Vec::with_capacity(allowed_dirs.len());
     for dir in allowed_dirs {
@@ -1229,7 +1325,9 @@ pub fn serve_with_allowed_dirs(
         }
         Ok(())
     });
-    let mut server = Server::new(lidar, send.clone()).with_allowed_dirs(canonical_dirs);
+    let mut server = Server::new(lidar, send.clone())
+        .with_allowed_dirs(canonical_dirs)
+        .with_tool_timeout(tool_timeout);
     let read = (|| {
         let mut stdin = std::io::stdin().lock();
         loop {
@@ -1826,6 +1924,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn tool_timeout_kills_slow_child_deterministically() {
+        let (send, replies) = std::sync::mpsc::channel();
+        let mut s = Server::new(vec!["sh".into(), "-c".into(), "exec sleep 30".into()], send)
+            .with_tool_timeout(Some(Duration::from_millis(120)));
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": "timed",
+            "method": "tools/call",
+            "params": {"name": "info", "arguments": {"args": []}}
+        });
+        assert!(s.handle(&call.to_string()).is_none());
+        let raw = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected timeout reply well before sleep finishes");
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["id"], "timed");
+        assert_eq!(reply["result"]["isError"], Value::Bool(true));
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("timed out"),
+            "expected timeout diagnostic, got: {reply}"
+        );
+        s.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn batch_runs_calls_and_replies_together() {
         let (send, replies) = std::sync::mpsc::channel();
         let mut s = Server::new(vec!["sh".into(), "-c".into(), "echo done".into()], send);
@@ -1943,7 +2068,8 @@ mod tests {
             OsString::from("sh"),
         ];
         for flag in ["-h", "--help", "-V", "--version", "--json-usage", "-o"] {
-            let res = call_preview(&echo_cmd, vec![OsString::from(flag)], &cancel, None).unwrap();
+            let res =
+                call_preview(&echo_cmd, vec![OsString::from(flag)], &cancel, None, None).unwrap();
             let text = res["content"][0]["text"].as_str().unwrap();
             assert!(
                 !text.contains("lidar-preview-"),
@@ -2168,9 +2294,10 @@ mod tests {
             std::io::Cursor::new(fake_stderr.into_bytes()),
             json!("p1"),
             tx,
+            Arc::new(Mutex::new(true)),
         )
         .unwrap();
-        let (kept, _total) = handle.join().unwrap();
+        let (kept, _total) = handle.recv().unwrap();
         let kept_str = String::from_utf8(kept).unwrap();
         assert_eq!(kept_str, "normal warning line\n");
 

@@ -47,6 +47,6 @@ repos:
         pass_filenames: false
       - id: node-check-playground
         name: node --check (playground JS)
-        entry: node --check
+        entry: bash -c 'for f in "$@"; do node --check "$f" || exit 1; done' --
         language: system
         files: ^docs/javascripts/.*\.js$

@@ -214,7 +214,7 @@ fn make_output_template(dem: &Array2D<f64>, data: Vec<f64>) -> Result<Array2D<f6
 /// excessive memory allocation or O(N·k²) denial-of-service on untrusted input.
 const MAX_KERNEL_SIZE: usize = 1025;
 
-fn validate_kernel_size(kernel_size: usize) -> Result<()> {
+pub(crate) fn validate_kernel_size(kernel_size: usize) -> Result<()> {
     if kernel_size == 0 || kernel_size > MAX_KERNEL_SIZE {
         return Err(Error::InvalidArgument(format!(
             "kernel_size must be in 1..={MAX_KERNEL_SIZE}, got {kernel_size}"
