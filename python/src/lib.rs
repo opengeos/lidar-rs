@@ -1,12 +1,13 @@
 //! PyO3 bindings exposing the `lidar-rs` API to Python with zero GDAL dependencies.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use terrio::crs::SpatialRef;
 
 use lidar::pointcloud::{
@@ -16,14 +17,15 @@ use lidar::pointcloud::{
 };
 use lidar::{
     AnimateInundationOptions, Array2D, ArtifactClassifierOptions, Bbox, BreachMode, BreachOptions,
-    BurnCulvertsOptions, BurnStreamsOptions, CatchmentHierarchyOptions, CatchmentHierarchyRecord,
-    ConnectivityGraph, DelineateCatchmentsOptions, DelineateFlowPathsOptions, DelineateOptions,
-    DelineationMethod, DemProduct, DownloadOptions, EmbankmentArtifactCandidate, EptStreamOptions,
-    ExtractSinksOptions, FeaturePreservingOptions, FederalBundleOptions, FsmBasinSummary,
-    FsmHydrographPoint, FsmMassBalance, GraphEdge, GraphNode, GreenAmptParams, HillshadeOptions,
-    InMemoryDepressions, InundationForcing, MergeTreeNode, MergeTreeOptions, NestedDepression,
-    NoaaAtlas14Table, RasterOutputOptions, RecessionCurvePoint, RecessionOptions, Region,
-    RoutingMode, RunPipelineOptions, SimulateInundationOptions, SinkDepression,
+    BurnCulvertsOptions, BurnStreamsOptions, CancellationToken, CatchmentHierarchyOptions,
+    CatchmentHierarchyRecord, ConnectivityGraph, DelineateCatchmentsOptions,
+    DelineateFlowPathsOptions, DelineateOptions, DelineationMethod, DemProduct, DownloadOptions,
+    EmbankmentArtifactCandidate, EptStreamOptions, ExecutionControl, ExtractSinksOptions,
+    FeaturePreservingOptions, FederalBundleOptions, FsmBasinSummary, FsmHydrographPoint,
+    FsmMassBalance, GraphEdge, GraphNode, GreenAmptParams, HillshadeOptions, InMemoryDepressions,
+    InundationForcing, MergeTreeNode, MergeTreeOptions, NestedDepression, NoaaAtlas14Table,
+    ProgressCallback, ProgressEvent, RasterOutputOptions, RecessionCurvePoint, RecessionOptions,
+    Region, RoutingMode, RunPipelineOptions, SimulateInundationOptions, SinkDepression,
     SpillAttenuationOptions, SpillFlowPath, SynthesizeCulvertsOptions, TiledDelineationOptions,
     TiledOutputOptions, TnmProductItem, Topology, WbdLevel,
 };
@@ -35,6 +37,94 @@ fn to_py_err(e: lidar::Error) -> PyErr {
         }
         other => PyRuntimeError::new_err(other.to_string()),
     }
+}
+
+/// Bridges `lidar::ExecutionControl` progress/cancellation checkpoints to Python.
+///
+/// On every progress event this checks Python signals (`KeyboardInterrupt` / Ctrl-C) and,
+/// when a `progress_callback` is provided, invokes `cb(stage, fraction, message)`. Returning
+/// `False` or raising any Python exception cooperatively cancels the in-flight Rust operation.
+struct PyProgressCallback {
+    callback: Option<Py<PyAny>>,
+    cancel: CancellationToken,
+    error: Arc<Mutex<Option<PyErr>>>,
+}
+
+impl ProgressCallback for PyProgressCallback {
+    fn on_progress(&self, event: &ProgressEvent) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        Python::attach(|py| {
+            if let Err(sig_err) = py.check_signals() {
+                if let Ok(mut slot) = self.error.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(sig_err);
+                }
+                self.cancel.cancel();
+                return;
+            }
+            if let Some(ref cb) = self.callback {
+                match cb.call1(
+                    py,
+                    (
+                        event.stage.as_str(),
+                        event.fraction,
+                        event.message.as_deref(),
+                    ),
+                ) {
+                    Ok(ret) => {
+                        if let Ok(false) = ret.bind(py).extract::<bool>() {
+                            self.cancel.cancel();
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut slot) = self.error.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(err);
+                        }
+                        self.cancel.cancel();
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn run_with_py_control<T, F>(
+    py: Python<'_>,
+    progress_callback: Option<Py<PyAny>>,
+    work: F,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce(&ExecutionControl) -> lidar::Result<T> + Send,
+{
+    if let Some(ref cb) = progress_callback
+        && !cb.bind(py).is_callable()
+    {
+        return Err(PyValueError::new_err("progress_callback must be callable"));
+    }
+    let cancel = CancellationToken::new();
+    let err_slot: Arc<Mutex<Option<PyErr>>> = Arc::new(Mutex::new(None));
+    let control = ExecutionControl::new()
+        .with_progress(Arc::new(PyProgressCallback {
+            callback: progress_callback,
+            cancel: cancel.clone(),
+            error: err_slot.clone(),
+        }))
+        .with_cancel(cancel);
+
+    let res = py.detach(move || work(&control));
+    if let Ok(mut slot) = err_slot.lock()
+        && let Some(py_err) = slot.take()
+    {
+        return Err(py_err);
+    }
+    py.check_signals()?;
+    res.map_err(to_py_err)
 }
 
 fn parse_topology(topo: &str) -> PyResult<Topology> {
@@ -1852,7 +1942,7 @@ fn lidar_to_chm_pit_free(
 }
 
 #[pyfunction]
-#[pyo3(signature = (in_lidar, out_dtm, tile_size=500.0, overlap=25.0, resolution=1.0, ground_method="csf", ground_class=2, method="linear", stat="idw", window_size=5, remove_outliers=false, ror_radius=None, ror_min_neighbors=None, sor_k=None, sor_sigma=None, compress=false, cog=false, read_resolution=None, max_level=None))]
+#[pyo3(signature = (in_lidar, out_dtm, tile_size=500.0, overlap=25.0, resolution=1.0, ground_method="csf", ground_class=2, method="linear", stat="idw", window_size=5, remove_outliers=false, ror_radius=None, ror_min_neighbors=None, sor_k=None, sor_sigma=None, compress=false, cog=false, read_resolution=None, max_level=None, progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn lidar_to_dtm_tiled(
     py: Python<'_>,
@@ -1875,6 +1965,7 @@ fn lidar_to_dtm_tiled(
     cog: bool,
     read_resolution: Option<f64>,
     max_level: Option<u32>,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<(usize, usize)> {
     let (csf, pmf, smrf) = build_ground_options(
         ground_class,
@@ -1922,12 +2013,13 @@ fn lidar_to_dtm_tiled(
     };
     let in_lidar = in_lidar.to_string();
     let out_dtm = out_dtm.to_string();
-    py.detach(move || lidar::lidar_to_dtm_tiled(&in_lidar, &out_dtm, &opts))
-        .map_err(to_py_err)
+    run_with_py_control(py, progress_callback, move |control| {
+        lidar::lidar_to_dtm_tiled_with_control(&in_lidar, &out_dtm, &opts, control)
+    })
 }
 
 #[pyfunction]
-#[pyo3(signature = (in_lidar, out_chm, tile_size=500.0, overlap=25.0, resolution=1.0, ground_method="csf", ground_class=2, window_size=5, remove_outliers=false, ror_radius=None, ror_min_neighbors=None, sor_k=None, sor_sigma=None, compress=false, cog=false, read_resolution=None, max_level=None))]
+#[pyo3(signature = (in_lidar, out_chm, tile_size=500.0, overlap=25.0, resolution=1.0, ground_method="csf", ground_class=2, window_size=5, remove_outliers=false, ror_radius=None, ror_min_neighbors=None, sor_k=None, sor_sigma=None, compress=false, cog=false, read_resolution=None, max_level=None, progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn lidar_to_chm_tiled(
     py: Python<'_>,
@@ -1948,6 +2040,7 @@ fn lidar_to_chm_tiled(
     cog: bool,
     read_resolution: Option<f64>,
     max_level: Option<u32>,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<(usize, usize)> {
     let (csf, pmf, smrf) = build_ground_options(
         ground_class,
@@ -1993,8 +2086,9 @@ fn lidar_to_chm_tiled(
     };
     let in_lidar = in_lidar.to_string();
     let out_chm = out_chm.to_string();
-    py.detach(move || lidar::lidar_to_chm_tiled(&in_lidar, &out_chm, &opts))
-        .map_err(to_py_err)
+    run_with_py_control(py, progress_callback, move |control| {
+        lidar::lidar_to_chm_tiled_with_control(&in_lidar, &out_chm, &opts, control)
+    })
 }
 
 #[pyfunction]
@@ -2712,7 +2806,7 @@ fn extract_sinks_array<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (sink_arr, min_size=1000, min_depth=0.3, interval=0.3, no_data=None, cell_size=1.0, geotransform=None, crs=None))]
+#[pyo3(signature = (sink_arr, min_size=1000, min_depth=0.3, interval=0.3, no_data=None, cell_size=1.0, geotransform=None, crs=None, progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn delineate_depressions_array<'py>(
     py: Python<'py>,
@@ -2724,15 +2818,16 @@ fn delineate_depressions_array<'py>(
     cell_size: f64,
     geotransform: Option<[f64; 6]>,
     crs: Option<&str>,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sink = from_py_array2_spatial(sink_arr, no_data, cell_size, geotransform, crs)?;
     let out_gt = sink.geotransform;
     let out_crs = crs_to_py(&sink.projection);
-    let mem = py
-        .detach(move || {
-            lidar::delineate_depressions_in_memory(&sink, min_size, min_depth, interval)
-        })
-        .map_err(to_py_err)?;
+    let mem = run_with_py_control(py, progress_callback, move |control| {
+        lidar::delineate_depressions_in_memory_with_control(
+            &sink, min_size, min_depth, interval, control,
+        )
+    })?;
 
     let dict = PyDict::new(py);
     dict.set_item("depression_id", to_py_array2_i32(py, mem.depression_id)?)?;
@@ -3165,7 +3260,7 @@ fn burn_streams(
 }
 
 #[pyfunction]
-#[pyo3(signature = (sink_arr, dem_arr=None, min_size=1000, min_depth=0.3, topology="D8", dem_is_refined=false, max_rating_curve_points=None, no_data=None, cell_size=1.0, geotransform=None, crs=None))]
+#[pyo3(signature = (sink_arr, dem_arr=None, min_size=1000, min_depth=0.3, topology="D8", dem_is_refined=false, max_rating_curve_points=None, no_data=None, cell_size=1.0, geotransform=None, crs=None, progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn delineate_depressions_merge_tree<'py>(
     py: Python<'py>,
@@ -3180,6 +3275,7 @@ fn delineate_depressions_merge_tree<'py>(
     cell_size: f64,
     geotransform: Option<[f64; 6]>,
     crs: Option<&str>,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let topo = parse_topology(topology)?;
     let sink = from_py_array2_spatial(sink_arr, no_data, cell_size, geotransform, crs)?;
@@ -3195,12 +3291,14 @@ fn delineate_depressions_merge_tree<'py>(
         dem_is_refined,
         max_rating_curve_points,
     };
-    let mt = py
-        .detach(move || match dem.as_ref() {
-            Some(d) => lidar::delineate_depressions_merge_tree_with_dem_in_memory(&sink, d, &opts),
-            None => lidar::delineate_depressions_merge_tree_in_memory(&sink, &opts),
-        })
-        .map_err(to_py_err)?;
+    let mt = run_with_py_control(py, progress_callback, move |control| match dem.as_ref() {
+        Some(d) => lidar::delineate_depressions_merge_tree_with_dem_in_memory_with_control(
+            &sink, d, &opts, control,
+        ),
+        None => {
+            lidar::delineate_depressions_merge_tree_in_memory_with_control(&sink, &opts, control)
+        }
+    })?;
 
     let dict = PyDict::new(py);
     dict.set_item(
@@ -3839,7 +3937,7 @@ fn build_connectivity_graph_from_parts<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dem_arr, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, rain_intensity_cm_h=5.0, rain_duration_h=50.0, time_step_h=1.0, runoff_coeff_arr=None, infiltration_arr=None, antecedent_depth_arr=None, hyetograph=None, breach_max_depth=None, no_data=None, cell_size=1.0, routing="static", geotransform=None, crs=None, runoff_coeff_no_data=None, infiltration_no_data=None, antecedent_depth_no_data=None, delineation_method="level_set", green_ampt=None, compute_hazard=false, recession_et_cm_h=None, recession_seepage_cm_h=None, recession_max_h=None))]
+#[pyo3(signature = (dem_arr, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, rain_intensity_cm_h=5.0, rain_duration_h=50.0, time_step_h=1.0, runoff_coeff_arr=None, infiltration_arr=None, antecedent_depth_arr=None, hyetograph=None, breach_max_depth=None, no_data=None, cell_size=1.0, routing="static", geotransform=None, crs=None, runoff_coeff_no_data=None, infiltration_no_data=None, antecedent_depth_no_data=None, delineation_method="level_set", green_ampt=None, compute_hazard=false, recession_et_cm_h=None, recession_seepage_cm_h=None, recession_max_h=None, progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn simulate_inundation_array<'py>(
     py: Python<'py>,
@@ -3870,6 +3968,7 @@ fn simulate_inundation_array<'py>(
     recession_et_cm_h: Option<f64>,
     recession_seepage_cm_h: Option<f64>,
     recession_max_h: Option<f64>,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let routing_mode = parse_routing_mode(routing)?;
     let delin_method = parse_delineation_method(delineation_method)?;
@@ -3920,34 +4019,32 @@ fn simulate_inundation_array<'py>(
         compress: false,
     };
 
-    let pipe = py
-        .detach(move || -> lidar::Result<_> {
-            let breach = breach_max_depth.map(|md| BreachOptions {
-                mode: BreachMode::Selective,
-                max_depth: Some(md),
-                ..Default::default()
-            });
-            let opts = lidar::InMemoryFullPipelineOptions {
-                kernel_size,
-                breach,
-                delineation_method: delin_method,
-                simulation: sim_opts,
-                routing: routing_mode,
-                forcing: InundationForcing {
-                    runoff_coeff: rc.as_ref(),
-                    infiltration_cm_h: inf.as_ref(),
-                    antecedent_depth: ant.as_ref(),
-                    hyetograph: hyetograph.as_deref(),
-                },
-                scalar_runoff_coeff: 1.0,
-                stream_vector: None,
-                green_ampt: ga_params,
-                compute_fsm_hazard: compute_hazard,
-                fsm_recession,
-            };
-            lidar::run_full_pipeline_in_memory(&raw_dem, &opts)
-        })
-        .map_err(to_py_err)?;
+    let pipe = run_with_py_control(py, progress_callback, move |control| {
+        let breach = breach_max_depth.map(|md| BreachOptions {
+            mode: BreachMode::Selective,
+            max_depth: Some(md),
+            ..Default::default()
+        });
+        let opts = lidar::InMemoryFullPipelineOptions {
+            kernel_size,
+            breach,
+            delineation_method: delin_method,
+            simulation: sim_opts,
+            routing: routing_mode,
+            forcing: InundationForcing {
+                runoff_coeff: rc.as_ref(),
+                infiltration_cm_h: inf.as_ref(),
+                antecedent_depth: ant.as_ref(),
+                hyetograph: hyetograph.as_deref(),
+            },
+            scalar_runoff_coeff: 1.0,
+            stream_vector: None,
+            green_ampt: ga_params,
+            compute_fsm_hazard: compute_hazard,
+            fsm_recession,
+        };
+        lidar::run_full_pipeline_in_memory_with_control(&raw_dem, &opts, control)
+    })?;
 
     let dict = PyDict::new(py);
     dict.set_item(
@@ -4072,7 +4169,7 @@ fn simulate_inundation_array<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (in_dem, out_dir, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, rain_intensity_cm_h=5.0, rain_duration_h=50.0, time_step_h=1.0, breach_max_depth=None, breach_max_length=40, culverts_vector=None, runoff_coeff_path=None, infiltration_path=None, antecedent_depth_path=None, hyetograph=None, stream_vector=None, use_f32=false, save_rasters=true, export_vectors=true, export_graph=true, compress=false, routing="static", delineation_method="level_set"))]
+#[pyo3(signature = (in_dem, out_dir, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, rain_intensity_cm_h=5.0, rain_duration_h=50.0, time_step_h=1.0, breach_max_depth=None, breach_max_length=40, culverts_vector=None, runoff_coeff_path=None, infiltration_path=None, antecedent_depth_path=None, hyetograph=None, stream_vector=None, use_f32=false, save_rasters=true, export_vectors=true, export_graph=true, compress=false, routing="static", delineation_method="level_set", progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline<'py>(
     py: Python<'py>,
@@ -4100,6 +4197,7 @@ fn run_pipeline<'py>(
     compress: bool,
     routing: &str,
     delineation_method: &str,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let routing_mode = parse_routing_mode(routing)?;
     let delin_method = parse_delineation_method(delineation_method)?;
@@ -4137,9 +4235,9 @@ fn run_pipeline<'py>(
         export_graph,
         ..Default::default()
     };
-    let res = py
-        .detach(move || lidar::run_pipeline(&in_dem, &out_dir, &opts))
-        .map_err(to_py_err)?;
+    let res = run_with_py_control(py, progress_callback, move |control| {
+        lidar::run_pipeline_with_control(&in_dem, &out_dir, &opts, control)
+    })?;
 
     let dict = PyDict::new(py);
     dict.set_item("out_dir", res.out_dir.to_string_lossy().as_ref())?;
@@ -4203,7 +4301,7 @@ fn run_pipeline<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (in_dem, out_dir, tile_size=2048, overlap=128, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, use_f32=true, delineation_method="level_set", write_rasters=false, write_gpkg=false, compress=false))]
+#[pyo3(signature = (in_dem, out_dir, tile_size=2048, overlap=128, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, use_f32=true, delineation_method="level_set", write_rasters=false, write_gpkg=false, compress=false, progress_callback=None))]
 #[allow(clippy::too_many_arguments)]
 fn delineate_depressions_tiled<'py>(
     py: Python<'py>,
@@ -4220,6 +4318,7 @@ fn delineate_depressions_tiled<'py>(
     write_rasters: bool,
     write_gpkg: bool,
     compress: bool,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let delin_method = parse_delineation_method(delineation_method)?;
     let in_dem = in_dem.to_string();
@@ -4242,11 +4341,11 @@ fn delineate_depressions_tiled<'py>(
         compress,
         ..Default::default()
     };
-    let res = py
-        .detach(move || {
-            lidar::delineate_depressions_tiled_with_outputs(&in_dem, &out_dir, &opts, &out_opts)
-        })
-        .map_err(to_py_err)?;
+    let res = run_with_py_control(py, progress_callback, move |control| {
+        lidar::delineate_depressions_tiled_with_control(
+            &in_dem, &out_dir, &opts, &out_opts, control,
+        )
+    })?;
 
     let dict = PyDict::new(py);
     dict.set_item("num_tiles", res.num_tiles)?;
@@ -4258,6 +4357,67 @@ fn delineate_depressions_tiled<'py>(
     }
     dict.set_item("depressions", deps)?;
     Ok(dict)
+}
+
+#[pyfunction]
+#[pyo3(signature = (depression_id_arr, depressions, geotransform=None, cell_size=1.0, crs=None, include_enclosing=true))]
+#[allow(clippy::too_many_arguments)]
+fn depressions_to_wkb<'py>(
+    py: Python<'py>,
+    depression_id_arr: PyReadonlyArray2<'_, i32>,
+    depressions: &Bound<'_, PyList>,
+    geotransform: Option<[f64; 6]>,
+    cell_size: f64,
+    crs: Option<&str>,
+    include_enclosing: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dep_id = from_py_array2_i32_spatial(depression_id_arr, cell_size, geotransform, crs)?;
+    let mut rust_deps = Vec::with_capacity(depressions.len());
+    for item in depressions.iter() {
+        let d = item.cast::<PyDict>()?;
+        let id: u32 = d
+            .get_item("id")?
+            .ok_or_else(|| PyValueError::new_err("depression dict missing required key 'id'"))?
+            .extract()?;
+        let level: u32 = dict_get_or(&d, "level", 1u32)?;
+        let children_ids: Vec<u32> = dict_get_or(&d, "children_ids", Vec::new())?;
+        let parent_id: u32 = dict_get_or(&d, "parent_id", 0u32)?;
+        let region_id: u32 = dict_get_or(&d, "region_id", 0u32)?;
+        rust_deps.push(NestedDepression {
+            id,
+            level,
+            count: dict_get_or(&d, "count", 0usize)?,
+            area: dict_get_or(&d, "area", 0.0f64)?,
+            volume: dict_get_or(&d, "volume", 0.0f64)?,
+            avg_depth: dict_get_or(&d, "avg_depth", 0.0f64)?,
+            max_depth: dict_get_or(&d, "max_depth", 0.0f64)?,
+            min_elev: dict_get_or(&d, "min_elev", 0.0f64)?,
+            max_elev: dict_get_or(&d, "max_elev", 0.0f64)?,
+            children_ids,
+            region_id,
+            perimeter: dict_get_or(&d, "perimeter", 0.0f64)?,
+            major_axis: dict_get_or(&d, "major_axis", 0.0f64)?,
+            minor_axis: dict_get_or(&d, "minor_axis", 0.0f64)?,
+            elongatedness: dict_get_or(&d, "elongatedness", 0.0f64)?,
+            eccentricity: dict_get_or(&d, "eccentricity", 0.0f64)?,
+            orientation: dict_get_or(&d, "orientation", 0.0f64)?,
+            area_bbox_ratio: dict_get_or(&d, "area_bbox_ratio", 0.0f64)?,
+            parent_id,
+            circularity: dict_get_or(&d, "circularity", 0.0f64)?,
+            depth_diam_ratio: dict_get_or(&d, "depth_diam_ratio", 0.0f64)?,
+            hypsometric_integral: dict_get_or(&d, "hypsometric_integral", 0.0f64)?,
+            rim_slope_deg: dict_get_or(&d, "rim_slope_deg", 0.0f64)?,
+            artifact_flag: dict_get_or(&d, "artifact_flag", false)?,
+        });
+    }
+    let wkb_pairs = py
+        .detach(move || lidar::depressions_to_wkb(&dep_id, &rust_deps, include_enclosing))
+        .map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    for (did, bytes) in wkb_pairs {
+        out.set_item(did, PyBytes::new(py, &bytes))?;
+    }
+    Ok(out)
 }
 
 fn parse_py_region(
@@ -4664,6 +4824,7 @@ fn _lidar_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(delineate_depressions, m)?)?;
     m.add_function(wrap_pyfunction!(delineate_depressions_array, m)?)?;
     m.add_function(wrap_pyfunction!(delineate_depressions_tiled, m)?)?;
+    m.add_function(wrap_pyfunction!(depressions_to_wkb, m)?)?;
     m.add_function(wrap_pyfunction!(delineate_mounts, m)?)?;
     m.add_function(wrap_pyfunction!(delineate_mounts_array, m)?)?;
     m.add_function(wrap_pyfunction!(compute_hillshade_array, m)?)?;

@@ -1101,6 +1101,87 @@ pub fn write_depressions_vector_with_enclosing(
     Ok(())
 }
 
+fn write_wkb_ring(buf: &mut Vec<u8>, ring: &Ring) {
+    let coords = &ring.0;
+    let needs_close = coords.len() >= 3
+        && (coords[0].x != coords[coords.len() - 1].x || coords[0].y != coords[coords.len() - 1].y);
+    let n = coords.len() + usize::from(needs_close);
+    buf.extend_from_slice(&(n as u32).to_le_bytes());
+    for c in coords {
+        buf.extend_from_slice(&c.x.to_le_bytes());
+        buf.extend_from_slice(&c.y.to_le_bytes());
+    }
+    if needs_close {
+        buf.extend_from_slice(&coords[0].x.to_le_bytes());
+        buf.extend_from_slice(&coords[0].y.to_le_bytes());
+    }
+}
+
+fn write_wkb_polygon(buf: &mut Vec<u8>, exterior: &Ring, interiors: &[Ring]) {
+    buf.push(1u8); // NDR little-endian
+    buf.extend_from_slice(&3u32.to_le_bytes()); // WKB Polygon
+    let num_rings = 1 + interiors.len();
+    buf.extend_from_slice(&(num_rings as u32).to_le_bytes());
+    write_wkb_ring(buf, exterior);
+    for hole in interiors {
+        write_wkb_ring(buf, hole);
+    }
+}
+
+fn geometry_to_wkb(geom: &Geometry) -> Option<Vec<u8>> {
+    match geom {
+        Geometry::Polygon {
+            exterior,
+            interiors,
+        } => {
+            let mut buf = Vec::new();
+            write_wkb_polygon(&mut buf, exterior, interiors);
+            Some(buf)
+        }
+        Geometry::MultiPolygon(polys) => {
+            let mut buf = Vec::new();
+            buf.push(1u8); // NDR little-endian
+            buf.extend_from_slice(&6u32.to_le_bytes()); // WKB MultiPolygon
+            buf.extend_from_slice(&(polys.len() as u32).to_le_bytes());
+            for (ext, ints) in polys {
+                write_wkb_polygon(&mut buf, ext, ints);
+            }
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
+/// Polygonizes nested depressions in pure Rust and encodes each depression geometry as
+/// ISO/OGC little-endian Well-Known Binary (`WKB`, Polygon type 3 or MultiPolygon type 6).
+///
+/// When `include_enclosing = true`, returns child-hole-free enclosing footprint polygons for
+/// both leaf (`level == 1`) and compound (`level >= 2`) depressions; when `false`, returns
+/// the disjoint level-slice polygons from `depression_id`.
+pub fn depressions_to_wkb(
+    depression_id: &Array2D<i32>,
+    depressions: &[NestedDepression],
+    include_enclosing: bool,
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let (layer, full_layer) =
+        build_depression_layers(depression_id, depressions, include_enclosing)?;
+    let target = full_layer.unwrap_or(layer);
+    let mut out = Vec::with_capacity(target.features.len());
+    for feat in &target.features {
+        let did = match feat.attributes.first() {
+            Some(FieldValue::Integer(i)) if *i > 0 => *i as u32,
+            Some(FieldValue::Float(f)) if *f > 0.0 && f.is_finite() => *f as u32,
+            _ => continue,
+        };
+        if let Some(geom) = feat.geometry.as_ref()
+            && let Some(wkb) = geometry_to_wkb(geom)
+        {
+            out.push((did, wkb));
+        }
+    }
+    Ok(out)
+}
+
 /// Runs the level-set nested depression delineation algorithm in memory on a sink raster.
 ///
 /// The `sink` raster should have valid elevation values inside sink regions and

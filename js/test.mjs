@@ -533,4 +533,59 @@ const mfdBytesForColor = lidar.mfdFlowAccumulation(demBytes, "dem.tif", 1.1);
 const mfdRgba = lidar.rasterColorRgba(mfdBytesForColor, "mfd.tif", "viridis", true);
 assert.equal(mfdRgba.length, 400 * 400 * 4);
 
+// 11. WASM ExecutionControl progress reporting and cooperative cancellation
+const progressEvents = [];
+const simWithProgress = lidar.simulateInundationAdvanced(
+  demBytes,
+  "dem.tif",
+  3,
+  1000,
+  0.3,
+  0.3,
+  5.0,
+  10.0,
+  2.0,
+  null,
+  1.0,
+  null,
+  "static",
+  "merge_tree",
+  (stage, fraction, message) => {
+    progressEvents.push({ stage, fraction, message });
+  },
+);
+assert.ok(progressEvents.length >= 3, `expected >= 3 progress events, got ${progressEvents.length}`);
+assert.equal(typeof progressEvents[0].stage, "string");
+assert.ok(progressEvents[0].fraction >= 0 && progressEvents[0].fraction <= 1);
+for (let i = 1; i < progressEvents.length; i++) {
+  assert.ok(
+    progressEvents[i].fraction >= progressEvents[i - 1].fraction - 1e-9,
+    "expected monotonic progress fractions",
+  );
+}
+simWithProgress.free();
+
+assert.throws(
+  () =>
+    lidar.simulateInundationAdvanced(
+      demBytes,
+      "dem.tif",
+      3,
+      1000,
+      0.3,
+      0.3,
+      5.0,
+      10.0,
+      2.0,
+      null,
+      1.0,
+      null,
+      "static",
+      "merge_tree",
+      () => false,
+    ),
+  /cancel/i,
+  "returning false from on_progress must cancel the workflow",
+);
+
 console.log("ALL lidar-wasm WASM TESTS PASSED!");

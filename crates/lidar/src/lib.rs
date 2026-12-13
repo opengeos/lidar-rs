@@ -189,8 +189,8 @@ pub use region::{
 pub use slicing::{
     DelineateOptions, DelineateResult, DelineationMethod, InMemoryDepressions, NestedDepression,
     build_enclosing_depressions_layer, delineate_depressions, delineate_depressions_in_memory,
-    delineate_depressions_in_memory_with_control, write_depressions_csv, write_depressions_vector,
-    write_depressions_vector_with_enclosing,
+    delineate_depressions_in_memory_with_control, depressions_to_wkb, write_depressions_csv,
+    write_depressions_vector, write_depressions_vector_with_enclosing,
 };
 pub use tiling::{
     TiledDelineationOptions, TiledDelineationResult, TiledOutputOptions,

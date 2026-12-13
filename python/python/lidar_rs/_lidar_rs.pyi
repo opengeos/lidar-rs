@@ -1,9 +1,12 @@
 """Type stubs for the compiled Rust extension module `lidar_rs._lidar_rs`."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
+
+ProgressCallback: TypeAlias = Callable[[str, float, str | None], Any]
 
 from ._types import (
     AnimateInundationResult,
@@ -174,7 +177,17 @@ def delineate_depressions_array(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> DelineationArrayResult: ...
+
+def depressions_to_wkb(
+    depression_id_arr: NDArray[np.int32],
+    depressions: list[dict[str, Any]],
+    geotransform: Geotransform | None = None,
+    cell_size: float = 1.0,
+    crs: str | None = None,
+    include_enclosing: bool = True,
+) -> dict[int, bytes]: ...
 
 def delineate_depressions_tiled(
     in_dem: str,
@@ -190,6 +203,7 @@ def delineate_depressions_tiled(
     write_rasters: bool = False,
     write_gpkg: bool = False,
     compress: bool = False,
+    progress_callback: ProgressCallback | None = None,
 ) -> TiledDelineationResult: ...
 
 def delineate_mounts(
@@ -321,6 +335,7 @@ def delineate_depressions_merge_tree(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> MergeTreeResult: ...
 
 def attenuate_fsm_hydrograph(
@@ -489,6 +504,7 @@ def simulate_inundation_array(
     recession_et_cm_h: float | None = None,
     recession_seepage_cm_h: float | None = None,
     recession_max_h: float | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> InundationArrayResult: ...
 
 def run_pipeline(
@@ -516,6 +532,7 @@ def run_pipeline(
     compress: bool = False,
     routing: str = "static",
     delineation_method: str = "level_set",
+    progress_callback: ProgressCallback | None = None,
 ) -> PipelineResult: ...
 
 def breach_depressions(
@@ -946,6 +963,7 @@ def lidar_to_dtm_tiled(
     cog: bool = False,
     read_resolution: float | None = None,
     max_level: int | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> tuple[int, int]: ...
 
 def lidar_to_chm_tiled(
@@ -966,6 +984,7 @@ def lidar_to_chm_tiled(
     cog: bool = False,
     read_resolution: float | None = None,
     max_level: int | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> tuple[int, int]: ...
 
 def stream_remote_pointcloud_aoi(
