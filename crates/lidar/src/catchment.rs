@@ -359,7 +359,11 @@ pub fn extract_sink_labels_from_raster(
     let is_bg = |v: f64| !v.is_finite() || v.rd_eq(nd) || (zero_is_bg && v == 0.0);
 
     let dem_data = dem.data();
-    let has_explicit_bg = sink_arr.data().iter().any(|&v| is_bg(v));
+    let has_explicit_bg = !zero_is_bg
+        && sink_arr
+            .data()
+            .iter()
+            .any(|&v| !v.is_finite() || v.rd_eq(nd));
     let mut all_pos_int = true;
     let mut unique_ids: HashSet<u32> = HashSet::new();
     let mut max_id = 0u32;

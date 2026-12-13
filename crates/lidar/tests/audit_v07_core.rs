@@ -239,10 +239,21 @@ fn csv_points_to_vector_trims_quoted_coords_and_handles_blank_header() {
     std::fs::write(&csv, "lat,lon,\"\"\n\" 47.123 \",\" -99.456 \",ok\n").unwrap();
     let count = csv_points_to_vector(&csv, &out, "lat", "lon").unwrap();
     assert_eq!(count, 1);
+    let ds = terrio::open_vector(out.to_str().unwrap(), &Default::default()).unwrap();
+    let names: Vec<&str> = ds.layers[0]
+        .schema
+        .fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"field"),
+        "expected blank CSV header to map to 'field', got {names:?}"
+    );
 }
 
 #[test]
-fn preview_renders_overlay_polylines_and_rejects_zero_max_dimension() {
+fn preview_renders_overlay_polylines_and_validates_time_step() {
     let mut dem = Array2D::from_vec(16, 16, vec![10.0; 256]).unwrap();
     dem.geotransform = [0.0, 1.0, 0.0, 16.0, 0.0, -1.0];
     dem.set_no_data(-9999.0);
@@ -251,7 +262,7 @@ fn preview_renders_overlay_polylines_and_rejects_zero_max_dimension() {
         &dem,
         None,
         &AnimateInundationOptions {
-            max_dimension: Some(0),
+            time_step_h: Some(-1.0),
             ..Default::default()
         },
     )

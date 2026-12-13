@@ -2318,7 +2318,7 @@ fn simulate_fill_spill_merge_impl(
 
             if topology_dirty {
                 let merge_ga_dt_h = if seg_dt.is_finite() {
-                    (t_seg_end - t_cur).max(seg_dt)
+                    (t_seg_end - t_cur).max((seg_dt * 1e-2).min(0.01))
                 } else {
                     t_seg_end - t_cur
                 };

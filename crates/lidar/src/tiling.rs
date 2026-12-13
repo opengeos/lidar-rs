@@ -227,10 +227,19 @@ struct RowBandSpool {
 
 impl RowBandSpool {
     fn new(out_dir: &Path, width: usize, height: usize) -> Result<Self> {
+        Self::new_with_seq(out_dir, width, height, &SPOOL_DIR_SEQ)
+    }
+
+    fn new_with_seq(
+        out_dir: &Path,
+        width: usize,
+        height: usize,
+        seq_counter: &AtomicU64,
+    ) -> Result<Self> {
         fs::create_dir_all(out_dir)?;
         let pid = std::process::id();
         let dir = loop {
-            let seq = SPOOL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
             let candidate = out_dir.join(format!(".lidar_tiled_spool_{pid}_{seq}"));
             match fs::create_dir(&candidate) {
                 Ok(()) => break candidate,
@@ -1845,19 +1854,21 @@ mod tests {
     fn row_band_spool_skips_preexisting_dirs_and_bounds_open_handles() {
         let tmp = tempfile::tempdir().unwrap();
         let pid = std::process::id();
-        // Pre-create the next expected spool dir with a stale band file; RowBandSpool::new
-        // must allocate a fresh directory instead of reusing the stale one.
-        let next_seq = SPOOL_DIR_SEQ.load(Ordering::Relaxed);
-        let stale_dir = tmp
-            .path()
-            .join(format!(".lidar_tiled_spool_{pid}_{next_seq}"));
+        let local_seq = AtomicU64::new(0);
+        // Pre-create seq 0 with a stale band file; RowBandSpool must skip it deterministically.
+        let stale_dir = tmp.path().join(format!(".lidar_tiled_spool_{pid}_0"));
         fs::create_dir_all(&stale_dir).unwrap();
-        fs::write(stale_dir.join("band_0.bin"), [0xABu8; SPOOL_REC_BYTES]).unwrap();
+        let stale_payload = [0xABu8; SPOOL_REC_BYTES];
+        fs::write(stale_dir.join("band_0.bin"), stale_payload).unwrap();
 
         let num_bands = MAX_OPEN_SPOOL_FILES + 12;
         let height = num_bands * STREAM_BAND_ROWS;
-        let mut spool = RowBandSpool::new(tmp.path(), 16, height).unwrap();
+        let mut spool = RowBandSpool::new_with_seq(tmp.path(), 16, height, &local_seq).unwrap();
         assert_ne!(spool.dir, stale_dir);
+        assert_eq!(
+            fs::read(stale_dir.join("band_0.bin")).unwrap(),
+            stale_payload
+        );
         assert!(!spool.written_bands[0]);
 
         // Write across more bands than MAX_OPEN_SPOOL_FILES (including revisiting band 0)

@@ -1557,9 +1557,19 @@ pub fn feature_preserving_smoothing(
         return Ok(dem.clone());
     }
 
-    // Full 2x2 CRS-aware metric affine basis: col step vx = (a, d), row step vy = (b, e) in meters.
-    let (vx, vy, _, _, _) =
-        crate::region::safe_crs_metric_basis(&dem.projection, &dem.geotransform, w, h);
+    // Geographic CRSs have degree horizontal spacing with meter vertical elevations, so convert
+    // horizontal steps to meters; projected CRSs (e.g. meters or State Plane feet) share
+    // horizontal and vertical units, so keep native affine spacing so `dz / dx` stays unit-consistent.
+    let (vx, vy) = if crate::region::crs_metric_scale(&dem.projection, &dem.geotransform, w, h)
+        .is_geographic
+    {
+        let (vx_m, vy_m, _, _, _) =
+            crate::region::safe_crs_metric_basis(&dem.projection, &dem.geotransform, w, h);
+        (vx_m, vy_m)
+    } else {
+        let (vx_n, vy_n, _) = crate::region::affine_basis(&dem.geotransform);
+        (vx_n, vy_n)
+    };
     let (a, d) = vx;
     let (b, e) = vy;
     let det = a * e - b * d;

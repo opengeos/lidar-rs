@@ -523,11 +523,6 @@ fn compute_gif_dimensions(
     if sw == 0 || sh == 0 {
         return Err(Error::InvalidArgument("input DEM is empty".into()));
     }
-    if options.max_dimension == Some(0) {
-        return Err(Error::InvalidArgument(
-            "max_dimension must be > 0 when specified".into(),
-        ));
-    }
     if let Some(dt) = options.time_step_h
         && (!dt.is_finite() || dt <= 0.0)
     {
