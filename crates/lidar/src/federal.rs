@@ -625,6 +625,52 @@ pub struct FederalBundleResult {
 /// Hard streaming download limit (8 GiB) to prevent unbounded disk exhaustion or gzip bombs.
 const MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+/// DNS resolver that delegates to `ureq`'s default resolver and rejects any hostname that
+/// resolves to a loopback, private, link-local, CGNAT, ULA, benchmarking, reserved, or
+/// embedded-private IPv6 address. Attached to production HTTPS agents so both initial
+/// requests and redirect hops are checked against the actual resolved socket addresses.
+#[derive(Debug, Default)]
+struct PublicIpResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicIpResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        if addrs.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        for addr in addrs.iter() {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refused connection to non-public resolved address {}",
+                        addr.ip()
+                    ),
+                )));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn build_agent_with_policy(config: ureq::config::Config, enforce_public_ips: bool) -> ureq::Agent {
+    if enforce_public_ips {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PublicIpResolver,
+        )
+    } else {
+        ureq::Agent::new_with_config(config)
+    }
+}
+
 fn make_agent_with_https(timeout_secs: u64, https_only: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(https_only)
@@ -632,7 +678,7 @@ fn make_agent_with_https(timeout_secs: u64, https_only: bool) -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(timeout_secs.max(5))))
         .user_agent(format!("lidar-rs/{}", crate::VERSION))
         .build();
-    ureq::Agent::new_with_config(config)
+    build_agent_with_policy(config, https_only)
 }
 
 fn make_agent(timeout_secs: u64) -> ureq::Agent {
@@ -650,7 +696,7 @@ fn make_download_agent_with_https(timeout_secs: u64, https_only: bool) -> ureq::
         .timeout_per_write(Some(Duration::from_secs(30)))
         .user_agent(format!("lidar-rs/{}", crate::VERSION))
         .build();
-    ureq::Agent::new_with_config(config)
+    build_agent_with_policy(config, https_only)
 }
 
 /// Builds an HTTP agent configured for large streaming file downloads using per-phase timeouts
@@ -1663,24 +1709,14 @@ pub fn download_wbd(
     out_path: impl AsRef<Path>,
     opts: &DownloadOptions,
 ) -> Result<usize> {
-    let out_path = out_path.as_ref();
-    if !opts.overwrite && out_path.exists() {
-        let ds = terrio::open_vector(
-            out_path
-                .to_str()
-                .ok_or_else(|| Error::InvalidArgument("non-UTF-8 output path".into()))?,
-            &VectorOpenOptions::default(),
-        )?;
-        return Ok(ds.layers.iter().map(|l| l.features.len()).sum());
-    }
-
-    let agent = make_agent(opts.timeout_secs);
     let level = opts.wbd_level;
     let out_fields = match level {
         WbdLevel::Huc12 => "huc12,name,areasqkm,states,hutype".to_string(),
         other => format!("{},name,areasqkm,states", other.field_name()),
     };
 
+    // Always validate `region` before honoring local cache files so invalid regions
+    // (e.g. malformed HUC codes or inverted bboxes) never succeed via stale outputs.
     let (base_params, clip_mask): (Vec<(&str, String)>, Option<&Path>) = match region {
         Region::Huc(raw_huc) => {
             let huc = Region::validate_huc(raw_huc)?;
@@ -1710,6 +1746,19 @@ pub fn download_wbd(
             (envelope_query_params(&bbox), mask)
         }
     };
+
+    let out_path = out_path.as_ref();
+    if !opts.overwrite && out_path.exists() {
+        let ds = terrio::open_vector(
+            out_path
+                .to_str()
+                .ok_or_else(|| Error::InvalidArgument("non-UTF-8 output path".into()))?,
+            &VectorOpenOptions::default(),
+        )?;
+        return Ok(ds.layers.iter().map(|l| l.features.len()).sum());
+    }
+
+    let agent = make_agent(opts.timeout_secs);
 
     let fc = fetch_arcgis_paginated(&agent, &level.query_url(), &base_params, &out_fields, opts)?;
     write_geojson_feature_collection(&fc, out_path, level.field_name(), clip_mask)
@@ -1820,6 +1869,8 @@ pub(crate) fn sanitize_tile_filename(download_url: &str, grid_key: &str) -> Stri
 fn is_disallowed_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let o = v4.octets();
     let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    let is_benchmark = o[0] == 198 && (o[1] & 0xfe) == 18;
+    let is_reserved = (o[0] & 0xf0) == 240;
     v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
@@ -1827,16 +1878,63 @@ fn is_disallowed_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || is_cgnat
+        || is_benchmark
+        || is_reserved
+}
+
+fn is_disallowed_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_disallowed_ipv4(mapped);
+    }
+    let segs = v6.segments();
+    // IPv4-compatible IPv6 (`::a.b.c.d`, deprecated RFC 4291)
+    if segs[0..6] == [0; 6] && (segs[6] != 0 || segs[7] > 1) {
+        let embedded = std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        if is_disallowed_ipv4(embedded) {
+            return true;
+        }
+    }
+    // NAT64 well-known prefix (`64:ff9b::/96`, RFC 6052) and local-use (`64:ff9b:1::/48`, RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        if segs[2] == 0x0001 {
+            return true;
+        }
+        if segs[2..6] == [0; 4] {
+            let embedded = std::net::Ipv4Addr::new(
+                (segs[6] >> 8) as u8,
+                (segs[6] & 0xff) as u8,
+                (segs[7] >> 8) as u8,
+                (segs[7] & 0xff) as u8,
+            );
+            if is_disallowed_ipv4(embedded) {
+                return true;
+            }
+        }
+    }
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
 }
 
 /// Lexical URL-level safety check for remote download URLs returned by federal catalogs.
 ///
 /// Rejects non-HTTPS schemes, ASCII control/whitespace characters, backslashes or percent-encoding
 /// in the authority, embedded userinfo, localhost/single-label hostnames, numeric shorthand IPv4
-/// encodings, and literal loopback/private/link-local/CGNAT/ULA IP addresses (including
-/// IPv4-mapped IPv6). This is a lexical pre-flight filter only: it does not perform DNS
-/// resolution, pin resolved IPs, revalidate HTTP redirect targets, or inspect child URLs fetched
-/// from remote catalog/EPT manifests.
+/// encodings, and literal loopback/private/link-local/CGNAT/ULA/benchmark/reserved IP addresses
+/// (including IPv4-mapped, IPv4-compatible, and NAT64 IPv6 encodings). Production HTTP agents also
+/// attach [`PublicIpResolver`] so DNS resolutions and redirect hops are verified at connect time.
 fn is_safe_https_download_url(url: &str) -> bool {
     if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return false;
@@ -1862,22 +1960,7 @@ fn is_safe_https_download_url(url: &str) -> bool {
         return false;
     }
     if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => !is_disallowed_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return !is_disallowed_ipv4(mapped);
-                }
-                let segs = v6.segments();
-                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || is_ula
-                    || is_link_local)
-            }
-        };
+        return !is_disallowed_ip(ip);
     }
     // Reject single-label hosts and non-standard numeric IPv4 encodings (e.g. `127.1`,
     // `2852039166`, `0x7f000001`, octal dotted quads) that `getaddrinfo` resolves as IPs.
@@ -2785,6 +2868,77 @@ pub(crate) fn clean_stale_bundle_outputs(
     remove_if_not_kept(manifest_path);
 }
 
+/// Preserves previously recorded same-region bundle artifact paths in `manifest.json` when a
+/// partial-subset run requests only a subset of datasets. Keeping those paths recorded ensures a
+/// subsequent run for a *different* region still deletes every stale file belonging to the prior
+/// region instead of leaving orphaned files behind.
+fn merge_preserved_manifest_outputs(
+    prev: &FederalBundleResult,
+    current: &FederalBundleResult,
+) -> FederalBundleResult {
+    let mut merged = current.clone();
+    if merged.wbd_path.is_none()
+        && let Some(ref p) = prev.wbd_path
+        && p.exists()
+    {
+        merged.wbd_path = Some(p.clone());
+        merged.wbd_count = prev.wbd_count;
+    }
+    if merged.dem_tiles.is_empty() {
+        let kept: Vec<PathBuf> = prev
+            .dem_tiles
+            .iter()
+            .filter(|p| p.exists())
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            merged.dem_tiles = kept;
+        }
+    }
+    if merged.dem_mosaic_path.is_none()
+        && let Some(ref p) = prev.dem_mosaic_path
+        && p.exists()
+    {
+        merged.dem_mosaic_path = Some(p.clone());
+    }
+    if merged.nhd_path.is_none()
+        && let Some(ref p) = prev.nhd_path
+        && p.exists()
+    {
+        merged.nhd_path = Some(p.clone());
+        merged.nhd_count = prev.nhd_count;
+    }
+    if merged.nwi_path.is_none()
+        && let Some(ref p) = prev.nwi_path
+        && p.exists()
+    {
+        merged.nwi_path = Some(p.clone());
+        merged.nwi_count = prev.nwi_count;
+    }
+    if merged.roads_path.is_none()
+        && let Some(ref p) = prev.roads_path
+        && p.exists()
+    {
+        merged.roads_path = Some(p.clone());
+        merged.roads_count = prev.roads_count;
+    }
+    if merged.culverts_path.is_none()
+        && let Some(ref p) = prev.culverts_path
+        && p.exists()
+    {
+        merged.culverts_path = Some(p.clone());
+        merged.culverts_count = prev.culverts_count;
+    }
+    if merged.noaa_atlas14_path.is_none()
+        && let Some(ref p) = prev.noaa_atlas14_path
+        && p.exists()
+    {
+        merged.noaa_atlas14_path = Some(p.clone());
+        merged.noaa_atlas14 = prev.noaa_atlas14.clone();
+    }
+    merged
+}
+
 /// Downloads a complete bundle of open U.S. federal datasets for `region` into `out_dir`.
 ///
 /// Downloads every dataset listed in `opts.datasets` (defaulting to WBD, 3DEP DEM, NHD,
@@ -2819,6 +2973,13 @@ pub fn download_federal_data(
     let manifest_path = out_dir.join("manifest.json");
     let cache_matches =
         manifest_matches_request(&manifest_path, &reg_key, &resolved.bbox, &opts.download);
+    let prior_matching_manifest = if cache_matches {
+        std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<FederalBundleResult>(&txt).ok())
+    } else {
+        None
+    };
     let mut bundle_dl_opts = opts.download.clone();
     if !cache_matches {
         // Invalidate prior manifest-managed per-region bundle files before writing new outputs
@@ -2945,7 +3106,11 @@ pub fn download_federal_data(
         noaa_atlas14,
         manifest_path: manifest_path.clone(),
     };
-    let manifest_json = serde_json::to_string_pretty(&result)
+    let manifest_to_save = match prior_matching_manifest.as_ref() {
+        Some(prev) => merge_preserved_manifest_outputs(prev, &result),
+        None => result.clone(),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest_to_save)
         .map_err(|e| Error::Parse(format!("failed serializing manifest JSON: {e}")))?;
     write_file_atomic(&manifest_path, manifest_json.as_bytes())?;
     Ok(result)
@@ -3120,15 +3285,43 @@ fn stream_pointcloud_aoi_impl(
     Ok(reader.read(&read_opts)?)
 }
 
+#[cfg(feature = "pointcloud")]
+fn validate_remote_url_public_dns(url: &str) -> Result<()> {
+    let uri: ureq::http::Uri = url
+        .parse()
+        .map_err(|e| Error::InvalidArgument(format!("invalid remote URL '{url}': {e}")))?;
+    let Some(authority) = uri.authority() else {
+        return Err(Error::InvalidArgument(
+            "remote COPC/EPT source_url is missing host authority".into(),
+        ));
+    };
+    let host_port = format!(
+        "{}:{}",
+        authority.host(),
+        authority.port_u16().unwrap_or(443)
+    );
+    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(host_port.as_str()) {
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(Error::InvalidArgument(format!(
+                    "remote COPC/EPT source_url resolved to non-public address {}",
+                    addr.ip()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Streams only the octree chunks overlapping an Area of Interest from a remote public HTTPS
 /// COPC (`.copc.laz`) or Entwine Point Tile (`ept.json`) dataset using HTTP range requests.
 ///
-/// Performs a **lexical-only** pre-flight URL check rejecting non-HTTPS schemes, control
-/// characters, embedded credentials, and literal loopback/private/link-local hosts. It does
-/// **not** perform DNS resolution / IP pinning, inspect HTTP redirect targets, or validate child
-/// `ept-data`/`ept-hierarchy` URLs referenced inside an EPT manifest (those requests are issued
-/// directly by `terrio`'s remote reader). Callers exposing this to untrusted URLs should enforce
-/// egress controls at the network/sandbox layer.
+/// Performs a lexical `https://` check plus a best-effort pre-flight DNS check rejecting literal
+/// or resolved non-public IP addresses, and scopes `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` on the
+/// calling thread so `terrio`'s remote reader refuses cross-origin redirects. Note that `terrio`
+/// resolves hosts independently (no IP pinning across DNS rebinding) and fetches child
+/// `ept-data`/`ept-hierarchy` URLs directly from the manifest; callers exposing this to untrusted
+/// URLs should still enforce egress controls at the network/sandbox layer.
 #[cfg(feature = "pointcloud")]
 pub fn stream_remote_pointcloud_aoi(
     opts: &EptStreamOptions,
@@ -3138,6 +3331,10 @@ pub fn stream_remote_pointcloud_aoi(
             "remote COPC/EPT source_url must be a safe public https:// URL".into(),
         ));
     }
+    validate_remote_url_public_dns(&opts.source_url)?;
+    let mut thread_opts = terrio::config::ThreadOptions::default();
+    thread_opts.insert("TERRIO_HTTP_FOLLOW_CROSS_ORIGIN".into(), Some("NO".into()));
+    let _scope = thread_opts.enter();
     stream_pointcloud_aoi_impl(&opts.source_url, opts)
 }
 
@@ -4282,5 +4479,120 @@ mod tests {
         srv.join().unwrap();
         assert!(res.is_err(), "oversized stream must fail immediately");
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn public_ip_resolver_blocks_private_ipv6_encodings_and_redirects() {
+        // Extended IPv4/IPv6 private & special-use ranges are rejected lexically.
+        for bad in [
+            "https://[::127.0.0.1]/a.tif",
+            "https://[::169.254.169.254]/latest/meta-data/",
+            "https://[64:ff9b::169.254.169.254]/a.tif",
+            "https://[64:ff9b:1::1]/a.tif",
+            "https://198.18.0.1/a.tif",
+            "https://240.0.0.1/a.tif",
+        ] {
+            assert!(
+                !is_safe_https_download_url(bad),
+                "expected URL '{bad}' to be rejected"
+            );
+        }
+        assert!(is_safe_https_download_url(
+            "https://[2606:4700:4700::1111]/a.tif"
+        ));
+
+        // PublicIpResolver refuses loopback connections even if HTTP is allowed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ureq::Agent::config_builder()
+            .https_only(false)
+            .max_redirects(5)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build();
+        let guarded = build_agent_with_policy(config, true);
+        let err = guarded.get(&format!("http://{addr}/secret")).call();
+        assert!(err.is_err(), "PublicIpResolver must refuse loopback target");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "PublicIpResolver must block before connecting to loopback"
+        );
+    }
+
+    #[test]
+    fn partial_subset_manifest_merge_preserves_prior_same_region_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wbd_file = tmp.path().join("wbd.gpkg");
+        let dem_file = tmp.path().join("dem.tif");
+        let noaa_file = tmp.path().join("noaa_atlas14.json");
+        std::fs::write(&wbd_file, b"wbd").unwrap();
+        std::fs::write(&dem_file, b"dem").unwrap();
+        std::fs::write(&noaa_file, b"{}").unwrap();
+
+        let bb = Bbox::new(-99.2, 47.0, -99.0, 47.2).unwrap();
+        let opts = DownloadOptions::default();
+        let manifest_path = tmp.path().join("manifest.json");
+        let prev = FederalBundleResult {
+            region_bbox: bb,
+            region_key: "bbox".to_string(),
+            dem_product: opts.dem_product,
+            wbd_level: opts.wbd_level,
+            clip_to_region: opts.clip_to_region,
+            mosaic_dem: opts.mosaic_dem,
+            transportation_layers: effective_transportation_layers(&opts),
+            wbd_path: Some(wbd_file.clone()),
+            wbd_count: 3,
+            dem_tiles: vec![],
+            dem_mosaic_path: Some(dem_file.clone()),
+            nhd_path: None,
+            nhd_count: 0,
+            nwi_path: None,
+            nwi_count: 0,
+            roads_path: None,
+            roads_count: 0,
+            culverts_path: None,
+            culverts_count: 0,
+            noaa_atlas14_path: None,
+            noaa_atlas14: None,
+            manifest_path: manifest_path.clone(),
+        };
+        let subset = FederalBundleResult {
+            wbd_path: None,
+            wbd_count: 0,
+            dem_mosaic_path: None,
+            noaa_atlas14_path: Some(noaa_file.clone()),
+            ..prev.clone()
+        };
+        let merged = merge_preserved_manifest_outputs(&prev, &subset);
+        assert_eq!(merged.wbd_path.as_deref(), Some(wbd_file.as_path()));
+        assert_eq!(merged.wbd_count, 3);
+        assert_eq!(merged.dem_mosaic_path.as_deref(), Some(dem_file.as_path()));
+        assert_eq!(
+            merged.noaa_atlas14_path.as_deref(),
+            Some(noaa_file.as_path())
+        );
+
+        // Writing the merged manifest ensures clean_stale_bundle_outputs removes all prior
+        // same-region artifacts if a later run switches to a different region.
+        std::fs::write(&manifest_path, serde_json::to_string(&merged).unwrap()).unwrap();
+        clean_stale_bundle_outputs(tmp.path(), &manifest_path, None);
+        assert!(!wbd_file.exists());
+        assert!(!dem_file.exists());
+        assert!(!noaa_file.exists());
+    }
+
+    #[test]
+    fn download_wbd_validates_region_before_using_cached_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("wbd.gpkg");
+        std::fs::write(&existing, b"placeholder").unwrap();
+        let err = download_wbd(
+            &Region::Huc("invalid-huc".into()),
+            &existing,
+            &DownloadOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
     }
 }

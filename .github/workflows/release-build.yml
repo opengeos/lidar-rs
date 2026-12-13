@@ -40,7 +40,7 @@ jobs:
           working-directory: python
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
-          args: --release --out dist
+          args: --release --locked --out dist
       - name: Check that the wheel carries the license files
         shell: bash
         run: python .github/scripts/check-license-files.py python/dist/*.whl
@@ -107,7 +107,7 @@ jobs:
       - name: Build CLI binary
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release -p lidar-cli --features download,parquet,flatgeobuf,lerc,tiles --target ${{ matrix.platform.target }}
+        run: cargo build --release --locked -p lidar-cli --features download,parquet,flatgeobuf,lerc,tiles --target ${{ matrix.platform.target }}
       - name: Check that the binary runs
         shell: bash
         run: |

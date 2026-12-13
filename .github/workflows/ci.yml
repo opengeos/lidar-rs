@@ -164,11 +164,12 @@ jobs:
         run: |
           cargo audit
           cargo audit --no-fetch --file js/Cargo.lock
+          cargo audit --no-fetch --file python/Cargo.lock
       - name: Verify ignored advisories match exact upstream crates and versions
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          for lock in Cargo.lock js/Cargo.lock; do
+          for lock in Cargo.lock js/Cargo.lock python/Cargo.lock; do
             report=$(cargo audit --no-fetch --json --file "$GITHUB_WORKSPACE/$lock" || true)
             unexpected=$(printf '%s' "$report" | jq -c '[
               .vulnerabilities.list[]

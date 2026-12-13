@@ -2729,10 +2729,21 @@ fn lidar_to_tiled_grid_impl(
     let pad_cells = (options.overlap / res).ceil() as usize;
 
     // Cap each row band's pixel buffer at ~128 MiB so very wide rasters never allocate multi-GB
-    // row-band buffers regardless of tile_size.
+    // row-band buffers regardless of tile_size. Also reject single rows that alone exceed this cap.
     const MAX_ROW_BAND_BYTES: usize = 128 * 1024 * 1024;
-    let max_band_rows =
-        (MAX_ROW_BAND_BYTES / (width.saturating_mul(std::mem::size_of::<f64>()).max(1))).max(1);
+    let Some(row_bytes) = width.checked_mul(std::mem::size_of::<f64>()) else {
+        return Err(Error::InvalidArgument(format!(
+            "tiled raster width ({width}) exceeds maximum single-row buffer limit ({} MiB)",
+            MAX_ROW_BAND_BYTES >> 20
+        )));
+    };
+    if row_bytes > MAX_ROW_BAND_BYTES {
+        return Err(Error::InvalidArgument(format!(
+            "tiled raster width ({width}) exceeds maximum single-row buffer limit ({} MiB)",
+            MAX_ROW_BAND_BYTES >> 20
+        )));
+    }
+    let max_band_rows = (MAX_ROW_BAND_BYTES / row_bytes.max(1)).max(1);
     let band_step_rows = tile_cells.min(max_band_rows);
 
     let mut row_bands: Vec<(usize, usize)> = Vec::new();
@@ -3358,5 +3369,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn tiled_dtm_rejects_oversized_single_row_before_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let las_path = tmp.path().join("wide.las");
+        let out_path = tmp.path().join("wide_dtm.tif");
+        // 2 points spanning 20,000,000 m at 1 m resolution => width ~ 20M => 160 MiB/row (> 128 MiB).
+        let cloud = PointCloud::new(
+            vec![
+                Dimension::new("x", Values::F64(vec![0.0, 20_000_000.0])),
+                Dimension::new("y", Values::F64(vec![0.0, 10.0])),
+                Dimension::new("z", Values::F64(vec![100.0, 100.0])),
+                Dimension::new("classification", Values::U8(vec![2, 2])),
+            ],
+            terrio::crs::SpatialRef::default(),
+        );
+        write_lidar(&cloud, &las_path, &PointWriteOptions::default()).unwrap();
+
+        let opts = TiledPointCloudOptions {
+            dtm: LidarToDtmOptions {
+                resolution: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = lidar_to_dtm_tiled(&las_path, &out_path, &opts).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        assert!(!out_path.exists());
     }
 }
