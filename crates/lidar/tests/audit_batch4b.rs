@@ -558,6 +558,7 @@ fn green_ampt_infiltration_physics_hyetograph_and_fsm_mass_conservation() {
             base: InundationForcing::default(),
             green_ampt: Some(ga),
             green_ampt_substep_h: Some(0.5),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -911,6 +912,7 @@ fn review_regressions_green_ampt_bounds_static_rejection_and_tiny_dt() {
             base: InundationForcing::default(),
             green_ampt: Some(ga),
             green_ampt_substep_h: Some(1e-9),
+            ..Default::default()
         },
     );
     assert!(

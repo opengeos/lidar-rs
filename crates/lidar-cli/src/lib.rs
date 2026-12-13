@@ -2420,6 +2420,7 @@ fn dispatch(
                 bool_comb_tif: comb_tif,
                 export_gpkg: gpkg,
                 compress,
+                ..Default::default()
             };
             let res = delineate_depressions(&in_sink, &out_dir, &opts)?;
             if json {
@@ -2463,6 +2464,7 @@ fn dispatch(
                 bool_comb_tif: comb_tif,
                 export_gpkg: gpkg,
                 compress,
+                ..Default::default()
             };
             let res = delineate_mounts(&input, &out_dir, &opts)?;
             if json {
@@ -3374,7 +3376,7 @@ fn dispatch(
                         hyetograph: opts.hyetograph.as_deref(),
                     },
                     green_ampt: opts.green_ampt,
-                    green_ampt_substep_h: None,
+                    ..Default::default()
                 };
                 let fsm_res = simulate_fill_spill_merge_with_green_ampt_in_memory(
                     &sinks_post.dem_refined,

@@ -115,6 +115,7 @@ fn test_delineate_depressions_on_sample_sink() {
         bool_comb_tif: false,
         export_gpkg: true,
         compress: false,
+        ..Default::default()
     };
     let res = delineate_depressions(&sink_path, tmp.path(), &opts).unwrap();
 
