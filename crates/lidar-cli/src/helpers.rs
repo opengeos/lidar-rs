@@ -81,22 +81,31 @@ pub(crate) fn parse_bbox4(s: &str, flag: &str) -> lidar::Result<[f64; 4]> {
     Ok([vals[0], vals[1], vals[2], vals[3]])
 }
 
+/// Parses a positive finite timeout in seconds into a [`Duration`] without overflowing.
+pub(crate) fn parse_positive_duration(flag: &str, secs: f64) -> lidar::Result<Duration> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(lidar::Error::InvalidArgument(format!(
+            "{flag} must be finite and > 0, got {secs}"
+        )));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| {
+        lidar::Error::InvalidArgument(format!(
+            "{flag} exceeds maximum representable duration: {secs}"
+        ))
+    })
+}
+
 /// Builds an [`ExecutionControl`] wired for CLI `-v/--verbose` diagnostics, MCP progress
-/// forwarding, and optional cooperative wall-clock cancellation via `--timeout-secs`.
+/// forwarding, and optional cooperative wall-clock cancellation via `--max-runtime-secs`.
 pub(crate) fn make_cli_control(
     verbosity: Verbosity,
-    timeout_secs: Option<f64>,
+    max_runtime_secs: Option<f64>,
 ) -> lidar::Result<ExecutionControl> {
     let mut control = make_progress_control(verbosity);
-    if let Some(secs) = timeout_secs {
-        if !secs.is_finite() || secs <= 0.0 {
-            return Err(lidar::Error::InvalidArgument(format!(
-                "--timeout-secs must be finite and > 0, got {secs}"
-            )));
-        }
+    if let Some(secs) = max_runtime_secs {
+        let deadline = parse_positive_duration("--max-runtime-secs", secs)?;
         let token = CancellationToken::new();
         let bg_token = token.clone();
-        let deadline = Duration::from_secs_f64(secs);
         let _ = std::thread::Builder::new()
             .name("lidar-cli-timeout".into())
             .spawn(move || {

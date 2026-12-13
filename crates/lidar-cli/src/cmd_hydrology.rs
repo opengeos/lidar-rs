@@ -19,7 +19,7 @@ use lidar::{
     scs_type2_hyetograph, simulate_inundation, simulate_inundation_advanced,
     uniform_runoff_coeff_raster_for_cn, write_connectivity_graph_edges_csv,
     write_connectivity_graph_json, write_connectivity_graphml, write_depressions_csv,
-    write_rating_curves_csv,
+    write_embankment_artifacts_csv, write_rating_curves_csv,
 };
 use richdem::DemNum;
 use serde_json::json;
@@ -344,9 +344,22 @@ pub(crate) fn run(
                     "cannot specify both --scs-type2-mm and --hyetograph-csv".into(),
                 ));
             }
-            let duration = duration
-                .or(cfg.duration)
-                .unwrap_or(if scs_type2_mm.is_some() { 24.0 } else { 50.0 });
+            let custom_hyetograph = hyetograph_csv
+                .as_deref()
+                .map(load_hyetograph_csv)
+                .transpose()?;
+            let custom_hyetograph_duration = custom_hyetograph
+                .as_ref()
+                .map(|steps| steps.iter().map(|(dt, _)| *dt).sum::<f64>());
+            let duration = duration.or(cfg.duration).unwrap_or_else(|| {
+                if let Some(hd) = custom_hyetograph_duration {
+                    hd
+                } else if scs_type2_mm.is_some() {
+                    24.0
+                } else {
+                    50.0
+                }
+            });
             let time_step = time_step.or(cfg.time_step).unwrap_or(DEFAULT_TIME_STEP_H);
             let breach_mode = match breach_mode {
                 Some(m) => Some(m),
@@ -474,8 +487,8 @@ pub(crate) fn run(
                     "--breach-max-length requires --breach-max-depth or --breach-mode".into(),
                 ));
             }
-            let hyetograph = if let Some(ref csv_path) = hyetograph_csv {
-                Some(load_hyetograph_csv(csv_path)?)
+            let hyetograph = if let Some(steps) = custom_hyetograph {
+                Some(steps)
             } else {
                 scs_type2_mm
                     .map(|mm| scs_type2_hyetograph(mm, duration, time_step))
@@ -623,12 +636,17 @@ pub(crate) fn run(
                 }
                 return Ok(());
             }
+            let hyetograph_precip_mm = hyetograph
+                .as_ref()
+                .map(|steps| steps.iter().map(|(dt, i)| dt * i * 10.0).sum::<f64>());
             let _cn_tmp_file;
             let resolved_runoff_coeff = if let Some(cn_path) = curve_number {
                 for cand in &candidate_outputs {
                     ensure_no_cli_path_collision(&cn_path, cand)?;
                 }
-                let precip_mm = scs_type2_mm.unwrap_or(rain_intensity * duration * 10.0);
+                let precip_mm = scs_type2_mm
+                    .or(hyetograph_precip_mm)
+                    .unwrap_or(rain_intensity * duration * 10.0);
                 let cn_arr = load_raster::<f64>(&cn_path, None)?;
                 let rc_arr = scs_curve_number_runoff(&cn_arr, precip_mm)?;
                 let tmp = tempfile::Builder::new()
@@ -640,7 +658,9 @@ pub(crate) fn run(
                 _cn_tmp_file = Some(tmp);
                 Some(tmp_path)
             } else if let Some(cn_val) = cn {
-                let precip_mm = scs_type2_mm.unwrap_or(rain_intensity * duration * 10.0);
+                let precip_mm = scs_type2_mm
+                    .or(hyetograph_precip_mm)
+                    .unwrap_or(rain_intensity * duration * 10.0);
                 let rc_arr = uniform_runoff_coeff_raster_for_cn(&input, cn_val, precip_mm)?;
                 let tmp = tempfile::Builder::new()
                     .prefix("lidar-cn-scalar-")
@@ -1021,7 +1041,18 @@ pub(crate) fn run(
                 .as_deref()
                 .map(load_hyetograph_csv)
                 .transpose()?;
-            let duration = duration.unwrap_or(if scs_type2_mm.is_some() { 24.0 } else { 50.0 });
+            let custom_hyetograph_duration = custom_hyetograph
+                .as_ref()
+                .map(|steps| steps.iter().map(|(dt, _)| *dt).sum::<f64>());
+            let duration = duration.unwrap_or_else(|| {
+                if let Some(hd) = custom_hyetograph_duration {
+                    hd
+                } else if scs_type2_mm.is_some() {
+                    24.0
+                } else {
+                    50.0
+                }
+            });
             let routing_mode: RoutingMode = routing.into();
             let opts = SimulateInundationOptions {
                 min_size,
@@ -1450,30 +1481,7 @@ pub(crate) fn run(
             if let Some(ref csv_path) = out_csv {
                 ensure_parent_dir(csv_path)?;
                 ensure_no_cli_path_collision(&input, csv_path)?;
-                let mut buf = String::from(
-                    "dep_id,level,area_m2,max_depth,elongatedness,barrier_width_m,barrier_height_ratio,rim_linearity,artifact_score,is_likely_artifact\n",
-                );
-                for c in &candidates {
-                    use std::fmt::Write as _;
-                    let bw = c
-                        .barrier_width_m
-                        .map_or_else(String::new, |v| format!("{v:.4}"));
-                    let _ = writeln!(
-                        buf,
-                        "{},{},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{}",
-                        c.dep_id,
-                        c.level,
-                        c.area_m2,
-                        c.max_depth,
-                        c.elongatedness,
-                        bw,
-                        c.barrier_height_ratio,
-                        c.rim_linearity,
-                        c.artifact_score,
-                        c.is_likely_artifact
-                    );
-                }
-                std::fs::write(csv_path, buf)?;
+                write_embankment_artifacts_csv(&candidates, csv_path)?;
             }
             if let Some(ref json_path) = out_json {
                 ensure_parent_dir(json_path)?;

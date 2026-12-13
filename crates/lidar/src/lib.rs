@@ -80,6 +80,7 @@ pub use conditioning::{
     EmbankmentArtifactCandidate, SynthesizeCulvertsOptions, breach_depressions,
     breach_depressions_file, breach_depressions_file_with_no_data, burn_culverts,
     burn_culverts_file, classify_embankment_artifacts, synthesize_culverts,
+    write_embankment_artifacts_csv,
 };
 pub use derivatives::{
     BurnStreamsOptions, burn_streams, burn_streams_file, compute_hand, compute_hand_from_threshold,

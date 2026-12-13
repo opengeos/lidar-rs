@@ -160,23 +160,51 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
         .unwrap();
     assert!(!conflict.status.success());
 
-    // Global --timeout-secs validation rejects non-positive durations.
-    let bad_timeout = Command::new(lidar_bin())
+    // Global --max-runtime-secs validation rejects non-positive and overflowing durations cleanly.
+    for bad in ["0", "1e300"] {
+        let bad_timeout = Command::new(lidar_bin())
+            .args([
+                "--max-runtime-secs",
+                bad,
+                "pipeline",
+                dem.to_str().unwrap(),
+                tmp.path().join("bad_to").to_str().unwrap(),
+                "--min-size",
+                "500",
+                "--no-rasters",
+                "--no-vectors",
+                "--no-graph",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !bad_timeout.status.success(),
+            "expected --max-runtime-secs {bad} to fail cleanly"
+        );
+    }
+
+    // A >50h custom hyetograph derives its full duration automatically instead of truncating to 50h.
+    let long_hyeto = tmp.path().join("long_hyeto.csv");
+    std::fs::write(&long_hyeto, "dt_h,intensity_cm_h\n30.0,1.0\n30.0,2.0\n").unwrap();
+    let dry_long = Command::new(lidar_bin())
         .args([
-            "--timeout-secs",
-            "0",
             "pipeline",
             dem.to_str().unwrap(),
-            tmp.path().join("bad_to").to_str().unwrap(),
-            "--min-size",
-            "500",
-            "--no-rasters",
-            "--no-vectors",
-            "--no-graph",
+            tmp.path().join("dry_long_out").to_str().unwrap(),
+            "--hyetograph-csv",
+            long_hyeto.to_str().unwrap(),
+            "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
-    assert!(!bad_timeout.status.success());
+    assert!(
+        dry_long.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_long.stderr)
+    );
+    let long_plan: Value = serde_json::from_slice(&dry_long.stdout).unwrap();
+    assert_eq!(long_plan["duration_h"].as_f64(), Some(60.0));
 }
 
 #[test]
@@ -257,10 +285,81 @@ fn mcp_populates_structured_content_and_honors_tool_timeout() {
     assert_eq!(sc["type"], Value::String("raster".into()));
     assert_eq!(sc["size"], serde_json::json!([400, 400]));
 
-    // Invalid --tool-timeout-secs <= 0 must be rejected immediately.
-    let bad_mcp = Command::new(lidar_bin())
-        .args(["mcp", "--tool-timeout-secs", "0"])
-        .output()
+    // Invalid --tool-timeout-secs (<= 0 or overflowing) must be rejected cleanly without panicking.
+    for bad in ["0", "1e300"] {
+        let bad_mcp = Command::new(lidar_bin())
+            .args(["mcp", "--tool-timeout-secs", bad])
+            .output()
+            .unwrap();
+        assert!(
+            !bad_mcp.status.success(),
+            "expected mcp --tool-timeout-secs {bad} to fail cleanly"
+        );
+    }
+
+    // A tiny --tool-timeout-secs must terminate an in-flight tool subprocess and return isError=true.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut timed_child = Command::new(lidar_bin())
+        .args(["mcp", "--tool-timeout-secs", "0.001"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(!bad_mcp.status.success());
+    let mut t_stdin = timed_child.stdin.take().unwrap();
+    let t_stdout = timed_child.stdout.take().unwrap();
+    let mut t_reader = BufReader::new(t_stdout);
+    writeln!(
+        t_stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#
+    )
+    .unwrap();
+    let slow_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "pipeline",
+            "arguments": {
+                "args": [
+                    dem.to_str().unwrap(),
+                    tmp.path().join("timed_out").to_str().unwrap(),
+                    "--min-size", "500",
+                    "--routing", "fsm",
+                    "--json"
+                ]
+            }
+        }
+    });
+    writeln!(t_stdin, "{slow_req}").unwrap();
+    t_stdin.flush().unwrap();
+
+    let mut timeout_reply: Option<Value> = None;
+    let mut t_line = String::new();
+    while t_reader.read_line(&mut t_line).unwrap() > 0 {
+        let trimmed = t_line.trim();
+        if !trimmed.is_empty() {
+            let v: Value = serde_json::from_str(trimmed).unwrap();
+            if v["id"] == 2 {
+                timeout_reply = Some(v);
+                break;
+            }
+        }
+        t_line.clear();
+    }
+    drop(t_stdin);
+    let t_status = timed_child.wait().unwrap();
+    assert!(
+        t_status.success(),
+        "mcp server exited abnormally after tool timeout: {t_status}"
+    );
+    let timeout_reply = timeout_reply.expect("missing tools/call reply for timed-out id=2");
+    assert_eq!(timeout_reply["result"]["isError"], Value::Bool(true));
+    let err_text = timeout_reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_text.contains("timed out"),
+        "expected timeout diagnostic, got: {timeout_reply}"
+    );
 }

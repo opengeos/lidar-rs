@@ -15,7 +15,7 @@ mod usage;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -45,9 +45,9 @@ pub(crate) struct Cli {
     /// Suppress informational human-readable output on stdout (errors and --json output still print)
     #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
     quiet: bool,
-    /// Optional cooperative wall-clock timeout in seconds for long-running workflows
-    #[arg(long = "timeout-secs", global = true, value_name = "SECONDS")]
-    timeout_secs: Option<f64>,
+    /// Optional cooperative wall-clock limit in seconds for long-running workflows (pipeline, merge-tree, tiled-depressions, classify-artifacts, rating-curves, connectivity-graph)
+    #[arg(long = "max-runtime-secs", global = true, value_name = "SECONDS")]
+    max_runtime_secs: Option<f64>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -1908,15 +1908,9 @@ fn dispatch(
                     "refusing to start recursive `lidar mcp` inside an MCP tool subprocess".into(),
                 ));
             }
-            let tool_timeout = match tool_timeout_secs {
-                Some(secs) if secs.is_finite() && secs > 0.0 => Some(Duration::from_secs_f64(secs)),
-                Some(secs) => {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--tool-timeout-secs must be finite and > 0, got {secs}"
-                    )));
-                }
-                None => None,
-            };
+            let tool_timeout = tool_timeout_secs
+                .map(|secs| helpers::parse_positive_duration("--tool-timeout-secs", secs))
+                .transpose()?;
             let cmd = match lidar_cmd {
                 Some(c) => c,
                 None => mcp::this_binary()?,
@@ -1979,7 +1973,7 @@ fn run_as_inner(args: Vec<OsString>, lidar_cmd: Option<Vec<OsString>>) -> i32 {
         return 2;
     }
     let verbosity = Verbosity::from_flags(cli.verbose, cli.quiet);
-    match dispatch(cli.command, lidar_cmd, verbosity, cli.timeout_secs) {
+    match dispatch(cli.command, lidar_cmd, verbosity, cli.max_runtime_secs) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
