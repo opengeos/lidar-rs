@@ -1650,3 +1650,33 @@ def test_v07_python_correctness_and_parity_regressions(tmp_path: Path) -> None:
             geotransform=(500_100.0, 2.0, 0.0, 4_500_014.0, 0.0, -2.0),
             crs="EPSG:32615",
         )
+    # Equivalent CRS representations (EPSG code vs WKT) are accepted; distinct CRSs are rejected.
+    wkt_32615 = (
+        'PROJCS["WGS 84 / UTM zone 15N",GEOGCS["WGS 84",'
+        'DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'
+        'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+        'PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],'
+        'PARAMETER["central_meridian",-93],PARAMETER["scale_factor",0.9996],'
+        'PARAMETER["false_easting",500000],PARAMETER["false_northing",0],'
+        'UNIT["metre",1],AUTHORITY["EPSG","32615"]]'
+    )
+    curves_wkt = lidar_rs.compute_rating_curves(
+        sink,
+        depressions=dep_with_meta,
+        interval=0.5,
+        min_size=1,
+        min_depth=0.5,
+        no_data=0.0,
+        crs=wkt_32615,
+    )
+    assert len(curves_wkt) >= 1
+    with pytest.raises(ValueError, match="depressions CRS"):
+        lidar_rs.compute_rating_curves(
+            sink,
+            depressions=dep_with_meta,
+            interval=0.5,
+            min_size=1,
+            min_depth=0.5,
+            no_data=0.0,
+            crs="EPSG:32616",
+        )

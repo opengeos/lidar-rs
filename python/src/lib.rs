@@ -4833,8 +4833,27 @@ fn cli_main(
     py.detach(move || lidar_cli::run_as(args, lidar_cmd))
 }
 
+#[pyfunction]
+fn crs_equivalent(a: &str, b: &str) -> bool {
+    let a_trim = a.trim();
+    let b_trim = b.trim();
+    if a_trim.eq_ignore_ascii_case(b_trim) {
+        return true;
+    }
+    if let (Ok(sa), Ok(sb)) = (
+        terrio::crs::SpatialRef::parse(a_trim),
+        terrio::crs::SpatialRef::parse(b_trim),
+    ) && !sa.is_unknown()
+        && !sb.is_unknown()
+    {
+        return sa.same_as(&sb);
+    }
+    false
+}
+
 #[pymodule]
 fn _lidar_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(crs_equivalent, m)?)?;
     m.add("__version__", lidar::VERSION)?;
     m.add_function(wrap_pyfunction!(cli_main, m)?)?;
     m.add_function(wrap_pyfunction!(mean_filter_array, m)?)?;

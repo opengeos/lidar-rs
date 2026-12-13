@@ -1776,11 +1776,12 @@ def compute_hillshade(
     )
 
 
-def _normalize_crs_str(crs: str) -> str:
-    s = " ".join(crs.strip().split())
-    if ":" in s and not any(ch in s for ch in (" ", "[", "{", "+")):
-        return s.upper()
-    return s
+def _crs_matches(a: str, b: str) -> bool:
+    a_norm = " ".join(a.strip().split())
+    b_norm = " ".join(b.strip().split())
+    if a_norm == b_norm:
+        return True
+    return bool(_lidar_rs.crs_equivalent(a_norm, b_norm))
 
 
 def _check_aux_grid_alignment(
@@ -1815,7 +1816,7 @@ def _check_aux_grid_alignment(
     if (
         aux_crs is not None
         and dem_crs is not None
-        and _normalize_crs_str(aux_crs) != _normalize_crs_str(dem_crs)
+        and not _crs_matches(aux_crs, dem_crs)
     ):
         raise ValueError(
             f"{name} CRS {aux_crs!r} does not match DEM CRS {dem_crs!r}"
