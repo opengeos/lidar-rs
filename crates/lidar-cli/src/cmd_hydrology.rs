@@ -594,6 +594,29 @@ pub(crate) fn run(
                         input.display()
                     )));
                 }
+                if out_dir.is_file() {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "output directory path is an existing file: '{}'",
+                        out_dir.display()
+                    )));
+                }
+                for (flag, opt_path) in [
+                    ("--culverts", culverts.as_ref()),
+                    ("--runoff-coeff", runoff_coeff.as_ref()),
+                    ("--curve-number", curve_number.as_ref()),
+                    ("--infiltration", infiltration.as_ref()),
+                    ("--antecedent-depth", antecedent_depth.as_ref()),
+                    ("--streams", streams.as_ref()),
+                ] {
+                    if let Some(p) = opt_path
+                        && !p.exists()
+                    {
+                        return Err(lidar::Error::InvalidArgument(format!(
+                            "{flag} path does not exist: '{}'",
+                            p.display()
+                        )));
+                    }
+                }
                 let delin_str = match delineation_method {
                     CliDelineationMethod::LevelSet => "level-set",
                     CliDelineationMethod::MergeTree => "merge-tree",
@@ -1438,12 +1461,15 @@ pub(crate) fn run(
             if let (Some(c), Some(j)) = (out_csv.as_ref(), out_json.as_ref()) {
                 ensure_no_cli_path_collision(c, j)?;
             }
+            let control = make_cli_control(verbosity, timeout_secs)?;
             let mut dem = load_raster::<f64>(&input, None)?;
+            control.check_cancelled()?;
             if kernel > 1 {
                 dem = median_filter(&dem, kernel)?;
+                control.check_cancelled()?;
             }
             let sinks = extract_sinks_in_memory(&dem, min_size, Topology::D8)?;
-            let control = make_cli_control(verbosity, timeout_secs)?;
+            control.check_cancelled()?;
             let deps = match delineation_method {
                 CliDelineationMethod::LevelSet => {
                     lidar::delineate_depressions_in_memory_with_control(
@@ -1470,6 +1496,7 @@ pub(crate) fn run(
                     mt.depressions
                 }
             };
+            control.check_cancelled()?;
             let opts = ArtifactClassifierOptions {
                 max_barrier_width_m: max_barrier_width,
                 min_exit_drop,

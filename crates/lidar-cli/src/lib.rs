@@ -1841,6 +1841,9 @@ fn dispatch(
     verbosity: Verbosity,
     timeout_secs: Option<f64>,
 ) -> lidar::Result<()> {
+    if let Some(secs) = timeout_secs {
+        helpers::parse_positive_duration("--max-runtime-secs", secs)?;
+    }
     let cmd_started = Instant::now();
     let emit_cmd_elapsed = !matches!(command, Commands::Mcp { .. } | Commands::Completions { .. });
     match command {

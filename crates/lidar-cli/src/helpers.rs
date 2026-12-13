@@ -1,8 +1,9 @@
 //! Shared CLI helpers: verbosity, cooperative progress & timeout control, path collision guards,
 //! JSON serialization, and list/bounding-box parsers.
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use lidar::pointcloud::ReturnKind;
@@ -95,26 +96,58 @@ pub(crate) fn parse_positive_duration(flag: &str, secs: f64) -> lidar::Result<Du
     })
 }
 
+/// RAII guard holding an [`ExecutionControl`] and its optional watchdog shutdown channel.
+///
+/// Dropping the guard immediately wakes and exits the watchdog thread so repeated in-process
+/// invocations (for example via Python `run_as`) do not accumulate sleeping threads.
+pub(crate) struct CliControlGuard {
+    control: ExecutionControl,
+    stop_tx: Option<mpsc::Sender<()>>,
+}
+
+impl Deref for CliControlGuard {
+    type Target = ExecutionControl;
+
+    fn deref(&self) -> &Self::Target {
+        &self.control
+    }
+}
+
+impl Drop for CliControlGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// Builds an [`ExecutionControl`] wired for CLI `-v/--verbose` diagnostics, MCP progress
 /// forwarding, and optional cooperative wall-clock cancellation via `--max-runtime-secs`.
 pub(crate) fn make_cli_control(
     verbosity: Verbosity,
     max_runtime_secs: Option<f64>,
-) -> lidar::Result<ExecutionControl> {
+) -> lidar::Result<CliControlGuard> {
     let mut control = make_progress_control(verbosity);
+    let mut stop_tx = None;
     if let Some(secs) = max_runtime_secs {
         let deadline = parse_positive_duration("--max-runtime-secs", secs)?;
         let token = CancellationToken::new();
         let bg_token = token.clone();
+        let (tx, rx) = mpsc::channel::<()>();
         let _ = std::thread::Builder::new()
             .name("lidar-cli-timeout".into())
             .spawn(move || {
-                std::thread::sleep(deadline);
-                bg_token.cancel();
+                if matches!(
+                    rx.recv_timeout(deadline),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    bg_token.cancel();
+                }
             });
+        stop_tx = Some(tx);
         control = control.with_cancel(token);
     }
-    Ok(control)
+    Ok(CliControlGuard { control, stop_tx })
 }
 
 pub(crate) fn make_progress_control(verbosity: Verbosity) -> ExecutionControl {

@@ -3,7 +3,7 @@
 //! - `stream-lidar` CLI subcommand
 //! - `pipeline --dry-run` (validation & plan output without side effects)
 //! - Custom `--hyetograph-csv` on `pipeline` and `simulate-inundation`
-//! - Global `--timeout-secs` validation
+//! - Global `--max-runtime-secs` validation
 //! - MCP `structuredContent` and `--tool-timeout-secs`
 
 use std::io::Write;
@@ -145,6 +145,47 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
     );
     assert!(pipe_dir.join("fsm_hydrograph.csv").exists());
 
+    // Standalone `simulate-inundation --hyetograph-csv` executes cleanly too.
+    let sim_dir = tmp.path().join("sim_hyeto");
+    let sink_path = test_data_dir().join("sink.tif");
+    let cat_path = pipe_dir.join("catchment_hir.tif");
+    let sim_out = Command::new(lidar_bin())
+        .args([
+            "simulate-inundation",
+            sink_path.to_str().unwrap(),
+            cat_path.to_str().unwrap(),
+            sim_dir.to_str().unwrap(),
+            "--min-size",
+            "500",
+            "--min-depth",
+            "0.3",
+            "--time-step",
+            "0.5",
+            "--hyetograph-csv",
+            hyeto_csv.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sim_out.status.success(),
+        "simulate-inundation --hyetograph-csv failed: {}",
+        String::from_utf8_lossy(&sim_out.stderr)
+    );
+    let sim_json: Value = serde_json::from_slice(&sim_out.stdout).unwrap();
+    let sim_csv = PathBuf::from(sim_json["summary_csv_path"].as_str().unwrap());
+    let sim_ft = PathBuf::from(sim_json["fill_time_path"].as_str().unwrap());
+    assert!(
+        sim_csv.exists(),
+        "missing summary CSV: {}",
+        sim_csv.display()
+    );
+    assert!(
+        sim_ft.exists(),
+        "missing fill_time raster: {}",
+        sim_ft.display()
+    );
+
     // Mutual exclusion with --scs-type2-mm must fail.
     let conflict = Command::new(lidar_bin())
         .args([
@@ -221,6 +262,11 @@ fn stream_lidar_cli_rejects_unsafe_url_or_missing_feature() {
         .unwrap();
     assert!(!out.status.success());
     assert!(!out_laz.exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("https://") || stderr.contains("download"),
+        "expected https:// or download-feature diagnostic, got: {stderr}"
+    );
 }
 
 #[test]
