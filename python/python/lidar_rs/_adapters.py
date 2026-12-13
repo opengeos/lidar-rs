@@ -359,14 +359,43 @@ def depressions_to_geodataframe(
             _normalize_transform(raw_gt) if raw_gt is not None else None
         ) or (0.0, 1.0, 0.0, float(rows), 0.0, -1.0)
         depressions = list(result.get("depressions", []))
+        geometries: list[Any] = []
+        records: list[dict[str, Any]] = []
+
+        # Fast Rust-backed polygonization + WKB path when shapely.from_wkb is available.
+        from_wkb: Any = None
+        try:
+            import shapely  # type: ignore[import-untyped,import-not-found]
+
+            from_wkb = getattr(shapely, "from_wkb", None)
+        except ImportError:
+            from_wkb = None
+
+        if from_wkb is not None and depressions:
+            from . import _lidar_rs
+
+            dep_id_i32 = np.ascontiguousarray(dep_id_arr, dtype=np.int32)
+            dep_dicts = [dict(dep) for dep in depressions]
+            wkb_map = _lidar_rs.depressions_to_wkb(
+                dep_id_i32,
+                dep_dicts,
+                gt,
+                1.0,
+                resolved_crs,
+                True,
+            )
+            for dep in dep_dicts:
+                raw_wkb = wkb_map.get(int(dep["id"]))
+                geometries.append(from_wkb(raw_wkb) if raw_wkb is not None else Polygon())
+                records.append(dep)
+            return gpd.GeoDataFrame(records, geometry=geometries, crs=resolved_crs)
+
         children_map: dict[int, list[int]] = {
             int(d["id"]): [int(cid) for cid in d.get("children_ids", [])]
             for d in depressions
             if "id" in d
         }
         id_bboxes = _compute_id_bboxes(dep_id_arr)
-        geometries: list[Any] = []
-        records: list[dict[str, Any]] = []
         for dep in depressions:
             did = int(dep["id"])
             member_ids = _descendant_ids(did, children_map)

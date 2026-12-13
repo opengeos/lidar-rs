@@ -528,6 +528,13 @@ export function attenuateFsmHydrograph(
   num_reservoirs: number,
 ): string;
 
+/** Progress callback invoked during long-running WASM workflows. Returning `false` cancels execution cooperatively. */
+export type ProgressCallback = (
+  stage: string,
+  fraction: number,
+  message: string | null,
+) => boolean | void;
+
 /** Delineates exact bottom-up Union-Find merge-tree depressions and continuous rating curves. */
 export function delineateDepressionsMergeTree(
   sink_bytes: Uint8Array,
@@ -535,6 +542,7 @@ export function delineateDepressionsMergeTree(
   min_size: number,
   min_depth: number,
   max_rating_curve_points?: number | null,
+  on_progress?: ProgressCallback | null,
 ): MergeTreeOutput;
 
 /** Flips a DEM upside-down (`-dem + max + delta`) and returns GeoTIFF bytes. */
@@ -591,6 +599,7 @@ export function delineateDepressions(
   min_size: number,
   min_depth: number,
   interval: number,
+  on_progress?: ProgressCallback | null,
 ): DepressionsOutput;
 
 /** Delineates nested elevated features (mounts, buildings, or tree canopies) from a DSM buffer. */
@@ -623,7 +632,7 @@ export function simulateInundation(
   time_step_h: number,
 ): InundationOutput;
 
-/** Runs the full in-memory hydrology and inundation pipeline with selective breaching, runoff coefficient, SCS Type II storm forcing, and static or FSM routing. */
+/** Runs the full in-memory hydrology and inundation pipeline with selective breaching, runoff coefficient, SCS Type II storm forcing, static or FSM routing, and optional progress/cancellation callback. */
 export function simulateInundationAdvanced(
   dem_bytes: Uint8Array,
   filename: string,
@@ -639,4 +648,5 @@ export function simulateInundationAdvanced(
   scs_type2_mm?: number | null,
   routing?: RoutingMode | string | null,
   delineation_method?: DelineationMethod | string | null,
+  on_progress?: ProgressCallback | null,
 ): InundationOutput;

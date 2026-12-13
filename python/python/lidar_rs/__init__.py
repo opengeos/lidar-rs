@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, overload
+
+ProgressCallback = Callable[[str, float, str | None], Any]
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -1183,6 +1185,7 @@ def lidar_to_dtm_tiled(
     cog: bool = False,
     read_resolution: float | None = None,
     max_level: int | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> tuple[int, int]:
     """Generate a bare-earth DTM GeoTIFF (or streaming COG) from a large point cloud in overlapping tiles."""
     cols, rows = _lidar_rs.lidar_to_dtm_tiled(
@@ -1205,6 +1208,7 @@ def lidar_to_dtm_tiled(
         bool(cog),
         float(read_resolution) if read_resolution is not None else None,
         int(max_level) if max_level is not None else None,
+        progress_callback,
     )
     return int(cols), int(rows)
 
@@ -1228,6 +1232,7 @@ def lidar_to_chm_tiled(
     cog: bool = False,
     read_resolution: float | None = None,
     max_level: int | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> tuple[int, int]:
     """Generate a CHM GeoTIFF (or streaming COG) from a large point cloud in overlapping tiles."""
     cols, rows = _lidar_rs.lidar_to_chm_tiled(
@@ -1248,6 +1253,7 @@ def lidar_to_chm_tiled(
         bool(cog),
         float(read_resolution) if read_resolution is not None else None,
         int(max_level) if max_level is not None else None,
+        progress_callback,
     )
     return int(cols), int(rows)
 
@@ -1655,6 +1661,8 @@ def delineate_depressions_array(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    *,
+    progress_callback: ProgressCallback | None = None,
 ) -> DelineationArrayResult:
     """Delineate nested depression hierarchy completely in memory from a 2D array, xarray DataArray, or rasterio dataset."""
     arr, gt, resolved_crs, nd = extract_spatial_array(
@@ -1669,6 +1677,28 @@ def delineate_depressions_array(
         float(cell_size),
         gt,
         resolved_crs,
+        progress_callback,
+    )
+
+
+def depressions_to_wkb(
+    depression_id: NDArray[Any],
+    depressions: Sequence[Mapping[str, Any]],
+    *,
+    geotransform: Geotransform | None = None,
+    cell_size: float = 1.0,
+    crs: str | None = None,
+    include_enclosing: bool = True,
+) -> dict[int, bytes]:
+    """Polygonize nested depressions in Rust and return `{dep_id: wkb_bytes}` (ISO/OGC little-endian WKB)."""
+    dep_id_i32 = np.ascontiguousarray(depression_id, dtype=np.int32)
+    return _lidar_rs.depressions_to_wkb(
+        dep_id_i32,
+        [dict(d) for d in depressions],
+        geotransform,
+        float(cell_size),
+        crs,
+        bool(include_enclosing),
     )
 
 
@@ -2017,6 +2047,7 @@ def delineate_depressions_merge_tree(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> MergeTreeResult:
     """Delineate exact bottom-up Union-Find merge-tree depressions and continuous rating curves."""
     arr, gt, resolved_crs, nd = extract_spatial_array(
@@ -2046,6 +2077,7 @@ def delineate_depressions_merge_tree(
         float(cell_size),
         gt,
         resolved_crs,
+        progress_callback,
     )
 
 
@@ -2612,6 +2644,7 @@ def simulate_inundation_array(
     recession_et_cm_h: float | None = None,
     recession_seepage_cm_h: float | None = None,
     recession_max_h: float | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> InundationArrayResult:
     """Run the complete hydrology and inundation pipeline in memory on a 2D array, xarray DataArray, or rasterio dataset.
 
@@ -2678,6 +2711,7 @@ def simulate_inundation_array(
         float(recession_et_cm_h) if recession_et_cm_h is not None else None,
         float(recession_seepage_cm_h) if recession_seepage_cm_h is not None else None,
         float(recession_max_h) if recession_max_h is not None else None,
+        progress_callback,
     )
 
 
@@ -2707,6 +2741,7 @@ def run_pipeline(
     routing: str = "static",
     *,
     delineation_method: str = "level_set",
+    progress_callback: ProgressCallback | None = None,
 ) -> PipelineResult:
     """Run the all-in-one in-memory hydrology pipeline from a raw DEM file to GeoPackage, CSV, GraphML, and rasters.
 
@@ -2741,6 +2776,7 @@ def run_pipeline(
         bool(compress),
         routing,
         delineation_method,
+        progress_callback,
     )
 
 
@@ -2759,6 +2795,7 @@ def delineate_depressions_tiled(
     write_rasters: bool = False,
     write_gpkg: bool = False,
     compress: bool = False,
+    progress_callback: ProgressCallback | None = None,
 ) -> TiledDelineationResult:
     """Delineate nested depressions across large DEMs using parallel overlapping tiles.
 
@@ -2780,6 +2817,7 @@ def delineate_depressions_tiled(
         bool(write_rasters),
         bool(write_gpkg),
         bool(compress),
+        progress_callback,
     )
 
 
@@ -3117,6 +3155,7 @@ __all__ = [
     "delineate_mounts",
     "delineate_mounts_array",
     "depressions_to_geodataframe",
+    "depressions_to_wkb",
     "dinf_flow_accumulation",
     "dinf_flow_direction",
     "download_3dep_dem",
