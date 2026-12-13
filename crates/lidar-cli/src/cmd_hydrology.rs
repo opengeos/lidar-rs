@@ -322,10 +322,12 @@ pub(crate) fn run(
                         .into(),
                 ));
             }
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let cfg = match config {
                 Some(ref p) => load_pipeline_config(p)?,
                 None => PipelineConfig::default(),
             };
+            control.check_cancelled()?;
             let input = input.or(cfg.input).ok_or_else(|| {
                 lidar::Error::InvalidArgument(
                     "pipeline requires an input DEM path (pass positional INPUT or set `input` in --config)"
@@ -345,7 +347,6 @@ pub(crate) fn run(
             let rain_intensity = rain_intensity
                 .or(cfg.rain_intensity)
                 .unwrap_or(DEFAULT_RAIN_INTENSITY_CM_H);
-            let control = make_cli_control(verbosity, max_runtime_secs)?;
             // Resolve mutually exclusive storm controls (CLI overrides config as one choice;
             // conflicting combinations within the same source are rejected).
             let (scs_type2_mm, hyetograph_csv) = match (scs_type2_mm, hyetograph_csv) {
@@ -509,6 +510,11 @@ pub(crate) fn run(
                 return Err(lidar::Error::InvalidArgument(
                     "--breach-max-length requires --breach-max-depth or --breach-mode".into(),
                 ));
+            }
+            if !duration.is_finite() || duration <= 0.0 {
+                return Err(lidar::Error::InvalidArgument(format!(
+                    "--duration must be finite and > 0, got {duration}"
+                )));
             }
             let hyetograph = if let Some(steps) = custom_hyetograph {
                 Some(clip_hyetograph(&steps, duration))
@@ -1157,6 +1163,11 @@ pub(crate) fn run(
                     50.0
                 }
             });
+            if !duration.is_finite() || duration <= 0.0 {
+                return Err(lidar::Error::InvalidArgument(format!(
+                    "--duration must be finite and > 0, got {duration}"
+                )));
+            }
             let custom_hyetograph =
                 custom_hyetograph.map(|steps| clip_hyetograph(&steps, duration));
             if let Some(ref hyeto_path) = hyetograph_csv {
@@ -1170,8 +1181,10 @@ pub(crate) fn run(
                 if let Ok(entries) = std::fs::read_dir(&out_dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name();
-                        let s = name.to_string_lossy();
-                        if s.starts_with("flood_") && s.ends_with(".tif") {
+                        let lower = name.to_string_lossy().to_ascii_lowercase();
+                        if lower.starts_with("flood_")
+                            && (lower.ends_with(".tif") || lower.ends_with(".tiff"))
+                        {
                             ensure_no_cli_path_collision(hyeto_path, &entry.path())?;
                         }
                     }

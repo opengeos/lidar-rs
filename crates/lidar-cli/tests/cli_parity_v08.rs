@@ -208,6 +208,32 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
     assert_eq!(steps[0]["inundated_cells"].as_u64(), Some(0));
     assert!(steps.last().unwrap()["inundated_cells"].as_u64().unwrap() > 0);
 
+    // Guard against case-insensitive flood_*.TIFF cleanup colliding with --hyetograph-csv.
+    let guarded_dir = tmp.path().join("sim_guard");
+    std::fs::create_dir_all(&guarded_dir).unwrap();
+    let flood_named_csv = guarded_dir.join("FLOOD_storm.TIFF");
+    std::fs::write(&flood_named_csv, "dt_h,intensity_cm_h\n1.0,2.0\n").unwrap();
+    let guard_out = Command::new(lidar_bin())
+        .args([
+            "simulate-inundation",
+            sink_path.to_str().unwrap(),
+            cat_path.to_str().unwrap(),
+            guarded_dir.to_str().unwrap(),
+            "--min-size",
+            "500",
+            "--min-depth",
+            "0.3",
+            "--hyetograph-csv",
+            flood_named_csv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!guard_out.status.success());
+    assert!(
+        flood_named_csv.exists(),
+        "collision guard must protect FLOOD_storm.TIFF from deletion"
+    );
+
     // Mutual exclusion with --scs-type2-mm must fail.
     let conflict = Command::new(lidar_bin())
         .args([
@@ -332,24 +358,27 @@ fn mcp_populates_structured_content_and_validates_tool_timeout() {
     writeln!(stdin, "{req}").unwrap();
     stdin.flush().unwrap();
 
-    let mut info_reply: Option<Value> = None;
-    let mut line = String::new();
-    while reader.read_line(&mut line).unwrap() > 0 {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            let v: Value = serde_json::from_str(trimmed).unwrap();
-            if v["id"] == 2 {
-                info_reply = Some(v);
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && v["id"] == 2
+            {
+                let _ = reply_tx.send(v);
                 break;
             }
+            line.clear();
         }
-        line.clear();
-    }
+    });
+    let info_reply = reply_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("timed out waiting for MCP tools/call reply id=2");
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "mcp server exited abnormally: {status}");
-
-    let info_reply = info_reply.expect("missing tools/call reply for id=2");
     assert_eq!(info_reply["result"]["isError"], Value::Bool(false));
     let sc = &info_reply["result"]["structuredContent"];
     assert!(

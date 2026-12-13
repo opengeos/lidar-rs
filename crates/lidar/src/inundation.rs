@@ -187,15 +187,6 @@ pub(crate) fn validate_options_with_hyetograph(
     Ok(n_steps_f as usize)
 }
 
-/// Validate simulation options (min_depth, non-zero interval, rain intensity, duration,
-/// time step, and `1..=MAX_SIMULATION_STEPS` step count) and return the number of steps.
-pub fn validate_simulation_options(
-    opts: &SimulateInundationOptions,
-    has_hyetograph: bool,
-) -> Result<usize> {
-    validate_options_with_hyetograph(opts, has_hyetograph)
-}
-
 struct RegionFillTask {
     bbox: (usize, usize, usize, usize),
     roi_elev: Vec<f64>,
@@ -4397,7 +4388,8 @@ pub struct SimulateInundationAdvancedOptions {
     /// Optional SCS Type II design storm total precipitation in millimeters.
     pub scs_type2_mm: Option<f64>,
     /// Optional custom time-varying rainfall hyetograph `Vec<(dt_h, intensity_cm_h)>`.
-    /// Mutually exclusive with `scs_type2_mm`.
+    /// Mutually exclusive with `scs_type2_mm`. Steps extending beyond
+    /// `simulation.rain_duration_h` are clipped to `simulation.rain_duration_h`.
     pub hyetograph: Option<Vec<(f64, f64)>>,
     /// Optional effective runoff coefficient (`0.0..=1.0`, scalar or aligned GeoTIFF).
     pub runoff_coeff: Option<ForcingInput>,
@@ -4613,19 +4605,24 @@ pub fn simulate_inundation(
 /// Compute the total storm duration (hours) and total precipitation (mm) of a hyetograph
 /// `[(dt_h, intensity_cm_h)]`, optionally clipped to `max_duration_h`.
 ///
-/// Non-finite or negative `max_duration_h` values are treated as uncapped.
+/// Consistent with [`clip_hyetograph`], a `Some(cap)` that is non-finite or `<= 0.0` returns
+/// `(0.0, 0.0)`; pass `None` for the uncapped storm total.
 pub fn hyetograph_totals(steps: &[(f64, f64)], max_duration_h: Option<f64>) -> (f64, f64) {
     let mut elapsed_h = 0.0;
     let mut precip_mm = 0.0;
-    let cap = max_duration_h.filter(|v| v.is_finite() && *v >= 0.0);
+    if let Some(limit) = max_duration_h
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return (0.0, 0.0);
+    }
     for &(dt, intensity) in steps {
         if !dt.is_finite() || dt <= 0.0 {
             continue;
         }
-        let eff_dt = match cap {
+        let eff_dt = match max_duration_h {
             Some(limit) => {
-                let rem = (limit - elapsed_h).max(0.0);
-                if rem <= 0.0 {
+                let rem = limit - elapsed_h;
+                if rem <= 1e-12 {
                     break;
                 }
                 dt.min(rem)
@@ -4677,7 +4674,7 @@ pub fn simulate_inundation_advanced(
     let n_steps = validate_options_with_hyetograph(sim_opts, has_hyeto)?;
     let hyetograph = if let Some(ref custom) = options.hyetograph {
         validate_custom_hyetograph(custom)?;
-        Some(custom.clone())
+        Some(clip_hyetograph(custom, sim_opts.rain_duration_h))
     } else {
         options
             .scs_type2_mm

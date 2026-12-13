@@ -276,47 +276,29 @@ fn normalize_prospective_path(path: &Path) -> PathBuf {
         path.to_path_buf()
     };
 
-    // Collapse lexical `.` and `..` first so paths like `new/../summary.json` resolve
-    // cleanly even when `new/` does not exist yet on disk.
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    let mut prefix_or_root = PathBuf::new();
+    // Walk component-by-component, canonicalizing any existing prefix BEFORE collapsing `..`
+    // so symlinks like `work/link/../new/..` resolve through `link`'s target first.
+    let mut cur = PathBuf::new();
     for comp in abs.components() {
         match comp {
-            Component::Prefix(p) => prefix_or_root.push(p.as_os_str()),
-            Component::RootDir => prefix_or_root.push(comp.as_os_str()),
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                stack.pop();
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
             }
-            Component::Normal(s) => stack.push(s.to_os_string()),
-        }
-    }
-    let mut normalized = prefix_or_root;
-    for part in stack {
-        normalized.push(part);
-    }
-
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return canon;
-    }
-
-    // Canonicalize the deepest existing ancestor and re-attach remaining trailing components.
-    let mut suffix = Vec::new();
-    let mut cur = normalized.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for part in suffix.into_iter().rev() {
-                out.push(part);
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
             }
-            return out;
         }
-        cur = parent;
     }
-    normalized
+    cur
 }
 
 fn same_existing_file(a: &Path, b: &Path) -> bool {
@@ -345,4 +327,49 @@ pub(crate) fn ensure_no_cli_path_collision(input: &Path, output: &Path) -> lidar
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prospective_path_collision_handles_missing_parent_symlink_and_hard_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("summary.json");
+        std::fs::write(&target, "{}").unwrap();
+
+        // Missing intermediate directory before `..` still collides with target.
+        let via_missing = tmp.path().join("new").join("..").join("summary.json");
+        assert!(ensure_no_cli_path_collision(&target, &via_missing).is_err());
+
+        // Distinct file does not collide.
+        let other = tmp.path().join("new").join("..").join("other.json");
+        assert!(ensure_no_cli_path_collision(&target, &other).is_ok());
+
+        #[cfg(unix)]
+        {
+            // Hard link collides via (dev, ino) file identity.
+            let hard = tmp.path().join("hardlink.json");
+            std::fs::hard_link(&target, &hard).unwrap();
+            assert!(ensure_no_cli_path_collision(&target, &hard).is_err());
+
+            // Symlink followed by `..` and missing dir resolves symlink before collapsing `..`.
+            let ext = tmp.path().join("external");
+            let nested = ext.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            let ext_csv = ext.join("inundation_curve.csv");
+            std::fs::write(&ext_csv, "x").unwrap();
+            let work = tmp.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            std::os::unix::fs::symlink(&nested, work.join("link")).unwrap();
+            let aliased = work
+                .join("link")
+                .join("..")
+                .join("new")
+                .join("..")
+                .join("inundation_curve.csv");
+            assert!(ensure_no_cli_path_collision(&ext_csv, &aliased).is_err());
+        }
+    }
 }

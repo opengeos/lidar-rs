@@ -154,8 +154,7 @@ pub use inundation::{
     simulate_inundation_pipeline_in_memory, simulate_inundation_with_forcing_in_memory,
     simulate_inundation_with_weighted_catchment_in_memory,
     simulate_inundation_with_weighted_catchment_in_memory_with_control,
-    uniform_runoff_coeff_raster_for_cn, validate_pipeline_options, validate_simulation_options,
-    write_inundation_summary_csv,
+    uniform_runoff_coeff_raster_for_cn, validate_pipeline_options, write_inundation_summary_csv,
 };
 pub use merge_tree::{
     MergeTreeNode, MergeTreeOptions, MergeTreeResult, delineate_depressions_merge_tree_in_memory,
