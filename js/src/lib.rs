@@ -693,6 +693,78 @@ pub fn hillshade_rgba(
     Ok(rgb_to_rgba(&rgb))
 }
 
+/// Colorizes any single-band floating-point GeoTIFF buffer into an RGBA pixel buffer
+/// (`width * height * 4` bytes) with a robust 2nd-98th percentile contrast stretch.
+///
+/// Supported colormaps: `"viridis"`, `"viridis_r"`, `"blues"`, `"blues_r"`.
+/// Set `log_scale = true` to apply `ln(1 + max(0, v))` before stretching (useful for
+/// flow accumulation rasters such as D-infinity or MFD).
+#[wasm_bindgen(js_name = rasterColorRgba)]
+pub fn raster_color_rgba(
+    bytes: &[u8],
+    filename: &str,
+    colormap: &str,
+    log_scale: bool,
+) -> Result<Vec<u8>, JsValue> {
+    let arr = read_array2d_f64(bytes, filename)?;
+    let (blues, invert) = match colormap.trim().to_ascii_lowercase().as_str() {
+        "viridis" | "" => (false, false),
+        "viridis_r" => (false, true),
+        "blues" => (true, false),
+        "blues_r" => (true, true),
+        other => {
+            return Err(JsValue::from_str(&format!(
+                "unsupported colormap {other:?}; expected 'viridis', 'viridis_r', 'blues', or 'blues_r'"
+            )));
+        }
+    };
+    let nd = arr.no_data();
+    let data = arr.data();
+    let mut vals: Vec<f64> = Vec::with_capacity(data.len());
+    for &v in data {
+        if v.is_finite() && !v.rd_eq(nd) {
+            let s = if log_scale { v.max(0.0).ln_1p() } else { v };
+            if s.is_finite() {
+                vals.push(s);
+            }
+        }
+    }
+    let mut out = vec![0u8; data.len() * 4];
+    if vals.is_empty() {
+        return Ok(out);
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    let lo = vals[((n - 1) as f64 * 0.02).round() as usize];
+    let hi = vals[((n - 1) as f64 * 0.98).round() as usize];
+    let (vmin, vmax) = if hi > lo {
+        (lo, hi)
+    } else {
+        (vals[0], vals[n - 1])
+    };
+    let span = (vmax - vmin).max(1e-12);
+    for (i, &v) in data.iter().enumerate() {
+        if !v.is_finite() || v.rd_eq(nd) {
+            continue;
+        }
+        let s = if log_scale { v.max(0.0).ln_1p() } else { v };
+        if !s.is_finite() {
+            continue;
+        }
+        let mut t = ((s - vmin) / span).clamp(0.0, 1.0);
+        if invert {
+            t = 1.0 - t;
+        }
+        let rgb = if blues { blues_rgb(t) } else { viridis_rgb(t) };
+        let o = i * 4;
+        out[o] = rgb[0];
+        out[o + 1] = rgb[1];
+        out[o + 2] = rgb[2];
+        out[o + 3] = 215;
+    }
+    Ok(out)
+}
+
 /// Converts a raster byte buffer into a Cloud Optimized GeoTIFF (COG) byte buffer.
 #[wasm_bindgen(js_name = imageToCog)]
 pub fn image_to_cog(bytes: &[u8], filename: &str, compression: &str) -> Result<Vec<u8>, JsValue> {

@@ -524,4 +524,13 @@ for (let i = 1; i < pulseAtt.length; i++) {
 assert.ok(Math.abs(volOut - volIn) / volIn < 0.05, `expected volume conservation within 5%: in=${volIn}, out=${volOut}`);
 simMtFsm.free();
 
+// 10. rasterColorRgba for Terrain Derivatives visualization
+const twiBytesForColor = lidar.computeTwi(demBytes, "dem.tif");
+const twiRgba = lidar.rasterColorRgba(twiBytesForColor, "twi.tif", "blues", false);
+assert.equal(twiRgba.length, 400 * 400 * 4);
+assert.ok(twiRgba.some((v, idx) => idx % 4 === 3 && v > 0), "expected visible pixels in rasterColorRgba");
+const mfdBytesForColor = lidar.mfdFlowAccumulation(demBytes, "dem.tif", 1.1);
+const mfdRgba = lidar.rasterColorRgba(mfdBytesForColor, "mfd.tif", "viridis", true);
+assert.equal(mfdRgba.length, 400 * 400 * 4);
+
 console.log("ALL lidar-wasm WASM TESTS PASSED!");

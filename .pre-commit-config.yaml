@@ -33,3 +33,20 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+      - id: cargo-fmt-python
+        name: cargo fmt (python)
+        entry: cargo fmt --manifest-path python/Cargo.toml -- --check
+        language: system
+        files: ^python/.*\.rs$
+        pass_filenames: false
+      - id: cargo-fmt-js
+        name: cargo fmt (js)
+        entry: cargo fmt --manifest-path js/Cargo.toml -- --check
+        language: system
+        files: ^js/.*\.rs$
+        pass_filenames: false
+      - id: node-check-playground
+        name: node --check (playground JS)
+        entry: node --check
+        language: system
+        files: ^docs/javascripts/.*\.js$

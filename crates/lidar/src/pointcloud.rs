@@ -2684,7 +2684,8 @@ fn lidar_to_tiled_grid_impl(
     let src_str = path_to_str(in_lidar)?;
     let reader = terrio::pointcloud::open_points(src_str)?;
     let hdr = reader.header();
-    if hdr.point_count == 0 {
+    let point_count = hdr.point_count;
+    if point_count == 0 {
         return Err(Error::Algorithm("input point cloud is empty".into()));
     }
     let min_x = hdr.min[0];
@@ -2808,8 +2809,110 @@ fn lidar_to_tiled_grid_impl(
         && !has_dtm_outlier_filters(&options.dtm)
         && options.dtm.ground_method == GroundFilterMethod::Preclassified;
 
+    // For non-spatially-indexed point clouds (plain LAS/LAZ/PLY/E57) with multiple tiles and
+    // moderate point counts (up to 5M points, bounding peak memory to ~200 MB), read the file
+    // ONCE and bucketize points into overlapping padded tiles in a single O(N) pass instead of
+    // re-opening and re-decoding the entire file per tile.
+    const SINGLE_PASS_BUCKET_MAX_POINTS: u64 = 5_000_000;
+    let lower_src = src_str.to_ascii_lowercase();
+    let is_spatially_indexed = lower_src.ends_with(".copc.laz") || lower_src.ends_with("ept.json");
+    let single_pass_cache: Option<(PointCloud, Vec<Vec<usize>>)> = if !is_spatially_indexed
+        && total_tiles > 1
+        && point_count <= SINGLE_PASS_BUCKET_MAX_POINTS
+    {
+        let global_read_opts = LidarReadOptions {
+            resolution: options.read_resolution,
+            max_level: options.max_level,
+            classifications: if preclassified_only {
+                vec![options.dtm.ground_class]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let cloud = read_lidar_windowed(in_lidar, &global_read_opts)?;
+        let n_bands = row_bands.len();
+        let n_strips = col_strips.len();
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n_bands * n_strips];
+        let band_y_bounds: Vec<(f64, f64)> = row_bands
+            .iter()
+            .map(|&(r0, r1)| {
+                let pr0 = r0.saturating_sub(pad_cells);
+                let pr1 = (r1 + pad_cells).min(height);
+                (top_y - pr1 as f64 * res, top_y - pr0 as f64 * res)
+            })
+            .collect();
+        let strip_x_bounds: Vec<(f64, f64)> = col_strips
+            .iter()
+            .map(|&(c0, c1)| {
+                let pc0 = c0.saturating_sub(pad_cells);
+                let pc1 = (c1 + pad_cells).min(width);
+                (min_x + pc0 as f64 * res, min_x + pc1 as f64 * res)
+            })
+            .collect();
+        let (xs, ys, _zs) = extract_xyz(&cloud)?;
+        let pad_f = pad_cells as f64;
+        let band_step_f = band_step_rows as f64;
+        let strip_step_f = tile_cells as f64;
+        for (idx, (&px, &py)) in xs.iter().zip(ys.iter()).enumerate() {
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            let rf = (top_y - py) / res;
+            let cf = (px - min_x) / res;
+            let b_lo = (((rf - pad_f - 1.0).max(0.0) / band_step_f).floor() as usize)
+                .min(n_bands.saturating_sub(1));
+            let b_hi = (((rf + pad_f + 1.0).max(0.0) / band_step_f).floor() as usize)
+                .min(n_bands.saturating_sub(1));
+            let s_lo = (((cf - pad_f - 1.0).max(0.0) / strip_step_f).floor() as usize)
+                .min(n_strips.saturating_sub(1));
+            let s_hi = (((cf + pad_f + 1.0).max(0.0) / strip_step_f).floor() as usize)
+                .min(n_strips.saturating_sub(1));
+            for (bi, &(by0, by1)) in band_y_bounds.iter().enumerate().take(b_hi + 1).skip(b_lo) {
+                if py < by0 || py > by1 {
+                    continue;
+                }
+                let row_off = bi * n_strips;
+                for (si, &(sx0, sx1)) in strip_x_bounds.iter().enumerate().take(s_hi + 1).skip(s_lo)
+                {
+                    if px >= sx0 && px <= sx1 {
+                        buckets[row_off + si].push(idx);
+                    }
+                }
+            }
+        }
+        drop((xs, ys, _zs));
+        Some((cloud, buckets))
+    } else {
+        None
+    };
+
+    let select_cloud_indices = |cloud: &PointCloud, indices: &[usize]| -> PointCloud {
+        let dims = cloud
+            .dimensions
+            .iter()
+            .map(|d| {
+                let vals = match &d.values {
+                    Values::U8(v) => Values::U8(indices.iter().map(|&i| v[i]).collect()),
+                    Values::I8(v) => Values::I8(indices.iter().map(|&i| v[i]).collect()),
+                    Values::U16(v) => Values::U16(indices.iter().map(|&i| v[i]).collect()),
+                    Values::I16(v) => Values::I16(indices.iter().map(|&i| v[i]).collect()),
+                    Values::U32(v) => Values::U32(indices.iter().map(|&i| v[i]).collect()),
+                    Values::I32(v) => Values::I32(indices.iter().map(|&i| v[i]).collect()),
+                    Values::U64(v) => Values::U64(indices.iter().map(|&i| v[i]).collect()),
+                    Values::I64(v) => Values::I64(indices.iter().map(|&i| v[i]).collect()),
+                    Values::F32(v) => Values::F32(indices.iter().map(|&i| v[i]).collect()),
+                    Values::F64(v) => Values::F64(indices.iter().map(|&i| v[i]).collect()),
+                };
+                Dimension::new(&d.name, vals)
+            })
+            .collect();
+        PointCloud::new(dims, cloud.crs.clone())
+    };
+
+    let n_strips = col_strips.len();
     let mut tiles_done = 0usize;
-    for &(core_r0, core_r1) in &row_bands {
+    for (band_idx, &(core_r0, core_r1)) in row_bands.iter().enumerate() {
         control.check_cancelled()?;
         let band_rows = core_r1 - core_r0;
         let pad_r0 = core_r0.saturating_sub(pad_cells);
@@ -2817,7 +2920,8 @@ fn lidar_to_tiled_grid_impl(
         let pad_y1 = top_y - pad_r0 as f64 * res;
         let pad_y0 = top_y - pad_r1 as f64 * res;
 
-        let run_tile = |&(core_c0, core_c1): &(usize, usize)| -> Result<(usize, usize, Vec<f64>)> {
+        let run_tile = |(strip_idx, &(core_c0, core_c1)): (usize, &(usize, usize))|
+         -> Result<(usize, usize, Vec<f64>)> {
             control.check_cancelled()?;
             let pad_c0 = core_c0.saturating_sub(pad_cells);
             let pad_c1 = (core_c1 + pad_cells).min(width);
@@ -2825,20 +2929,28 @@ fn lidar_to_tiled_grid_impl(
             let pad_x1 = min_x + pad_c1 as f64 * res;
             let pad_bounds = [pad_x0, pad_y0, pad_x1, pad_y1];
 
-            let read_opts = LidarReadOptions {
-                bounds: Some(pad_bounds),
-                resolution: options.read_resolution,
-                max_level: options.max_level,
-                classifications: if preclassified_only {
-                    vec![options.dtm.ground_class]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            };
-            let cloud = read_lidar_windowed(in_lidar, &read_opts)?;
             let core_w = core_c1 - core_c0;
             let mut core_vals = vec![nodata; band_rows * core_w];
+            let cloud = if let Some((ref full_cloud, ref buckets)) = single_pass_cache {
+                let indices = &buckets[band_idx * n_strips + strip_idx];
+                if indices.is_empty() {
+                    return Ok((core_c0, core_c1, core_vals));
+                }
+                select_cloud_indices(full_cloud, indices)
+            } else {
+                let read_opts = LidarReadOptions {
+                    bounds: Some(pad_bounds),
+                    resolution: options.read_resolution,
+                    max_level: options.max_level,
+                    classifications: if preclassified_only {
+                        vec![options.dtm.ground_class]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                };
+                read_lidar_windowed(in_lidar, &read_opts)?
+            };
             if cloud.is_empty() {
                 return Ok((core_c0, core_c1, core_vals));
             }
@@ -2905,16 +3017,19 @@ fn lidar_to_tiled_grid_impl(
         #[cfg(not(feature = "parallel"))]
         let strip_batch = 1usize;
 
-        for strip_chunk in col_strips.chunks(strip_batch) {
+        for (chunk_idx, strip_chunk) in col_strips.chunks(strip_batch).enumerate() {
+            let strip_base = chunk_idx * strip_batch;
             #[cfg(feature = "parallel")]
             let chunk_results: Vec<(usize, usize, Vec<f64>)> = strip_chunk
                 .par_iter()
-                .map(run_tile)
+                .enumerate()
+                .map(|(off, s)| run_tile((strip_base + off, s)))
                 .collect::<Result<Vec<_>>>()?;
             #[cfg(not(feature = "parallel"))]
             let chunk_results: Vec<(usize, usize, Vec<f64>)> = strip_chunk
                 .iter()
-                .map(run_tile)
+                .enumerate()
+                .map(|(off, s)| run_tile((strip_base + off, s)))
                 .collect::<Result<Vec<_>>>()?;
 
             for (core_c0, core_c1, core_vals) in chunk_results {

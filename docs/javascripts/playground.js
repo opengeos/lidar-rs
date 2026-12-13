@@ -51,6 +51,7 @@
   let workerInitialized = false;
   let workerSimRunId = 0;
   let workerMountsRunId = 0;
+  let workerDerivativesRunId = 0;
   let activeJobKind = null; // "run" | "gif" | "export" | "treeGif" | null
   let activeExportCount = 0;
   let treeGifCancelled = false;
@@ -59,6 +60,8 @@
   let activeObjectUrls = [];
   let currentSim = null; // main-thread fallback handle; freed on replace/unload
   let currentMounts = null; // main-thread fallback handle; freed on replace/unload
+  let currentDerivatives = null; // main-thread fallback buffers { twiTif, handTif, dinfTif, mfdTif }
+  let currentHydrograph = null; // { rawJson, rawPts, attPts, stepH }
   let currentSimId = 0;
   let nextRunId = 0;
   let currentSimStem = "";
@@ -356,9 +359,12 @@
       currentMounts.free();
       currentMounts = null;
     }
+    currentDerivatives = null;
+    currentHydrograph = null;
     if (!keepWorkerRun) {
       workerSimRunId = 0;
       workerMountsRunId = 0;
+      workerDerivativesRunId = 0;
       if (worker && workerPending.size === 0) {
         workerRequest({ type: "release" }).catch(() => {});
       }
@@ -2297,6 +2303,152 @@
     }
   }
 
+  function renderHydrographChart(rawPts, attPts) {
+    const wrap = $("lp-hydrograph-wrap");
+    const canvas = $("lp-hydrograph-chart");
+    const note = $("lp-hydrograph-note");
+    if (!wrap || !canvas) return;
+    if (!Array.isArray(rawPts) || rawPts.length < 2) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+
+    const { ctx, w, h } = prepareHidpiCanvas(canvas, 420, 175);
+    const pad = { left: 50, right: 16, top: 18, bottom: 30 };
+    const pw = w - pad.left - pad.right;
+    const ph = h - pad.top - pad.bottom;
+    ctx.clearRect(0, 0, w, h);
+
+    const fg = getComputedStyle(document.body).color || "#333";
+    const gridColor = "rgba(128,128,128,0.22)";
+
+    const hasAtt = Array.isArray(attPts) && attPts.length >= 2;
+    const maxT = Math.max(
+      rawPts[rawPts.length - 1].time_h || 0,
+      hasAtt ? attPts[attPts.length - 1].time_h || 0 : 0,
+      1e-6,
+    );
+    const peakRaw = Math.max(...rawPts.map((p) => p.q_boundary_m3_s || 0), 0);
+    const peakAtt = hasAtt ? Math.max(...attPts.map((p) => p.q_boundary_m3_s || 0), 0) : 0;
+    const maxQ = Math.max(peakRaw, peakAtt, 1e-6);
+
+    const xOf = (t) => pad.left + (Math.max(0, t) / maxT) * pw;
+    const yOf = (q) => pad.top + ph - (Math.max(0, q) / maxQ) * ph;
+
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.top + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + pw, y);
+      ctx.stroke();
+    }
+
+    // Raw FSM boundary discharge curve
+    ctx.beginPath();
+    for (let i = 0; i < rawPts.length; i++) {
+      const x = xOf(rawPts[i].time_h);
+      const y = yOf(rawPts[i].q_boundary_m3_s);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "#1976d2";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Nash-attenuated hydrograph curve
+    if (hasAtt) {
+      ctx.beginPath();
+      for (let i = 0; i < attPts.length; i++) {
+        const x = xOf(attPts[i].time_h);
+        const y = yOf(attPts[i].q_boundary_m3_s);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = "#ef6c00";
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+
+    // Axes labels
+    ctx.fillStyle = fg;
+    ctx.font = "11px system-ui, -apple-system, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i <= 2; i++) {
+      const val = (maxQ * (2 - i)) / 2;
+      const y = pad.top + (ph * i) / 2;
+      ctx.fillText(val >= 10 ? val.toFixed(1) : val.toFixed(3), pad.left - 6, y);
+    }
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText("0 h", pad.left, pad.top + ph + 6);
+    ctx.fillText(`${(maxT / 2).toFixed(1)} h`, pad.left + pw / 2, pad.top + ph + 6);
+    ctx.fillText(`${maxT.toFixed(1)} h`, pad.left + pw, pad.top + ph + 6);
+
+    // Legend
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = "#1976d2";
+    ctx.fillRect(pad.left + 6, 4, 12, 3);
+    ctx.fillStyle = fg;
+    ctx.fillText("Raw FSM Q (m³/s)", pad.left + 22, 1);
+    if (hasAtt) {
+      ctx.fillStyle = "#ef6c00";
+      ctx.fillRect(pad.left + 132, 4, 12, 3);
+      ctx.fillStyle = fg;
+      ctx.fillText("Nash attenuated", pad.left + 148, 1);
+    }
+
+    if (note) {
+      if (peakRaw <= 0) {
+        note.textContent = "Zero watershed boundary outflow during this storm (all runoff retained internally).";
+      } else if (hasAtt) {
+        const redPct = ((1 - peakAtt / peakRaw) * 100).toFixed(1);
+        note.textContent = `Peak raw Q = ${peakRaw.toFixed(3)} m³/s; Nash attenuated peak = ${peakAtt.toFixed(3)} m³/s (${redPct}% attenuation).`;
+      } else {
+        note.textContent = `Peak raw Q = ${peakRaw.toFixed(3)} m³/s (set Nash travel time > 0 h to compare attenuated outflow).`;
+      }
+    }
+  }
+
+  async function refreshNashAttenuation() {
+    if (!currentHydrograph || !currentHydrograph.rawJson) return;
+    const tt = Math.max(0, parseFloat($("lp-nash-tt")?.value) || 0);
+    const nRes = Math.max(1, Math.min(10, parseInt($("lp-nash-n")?.value, 10) || 2));
+    if (!(tt > 0)) {
+      currentHydrograph.attPts = [];
+      renderHydrographChart(currentHydrograph.rawPts, []);
+      return;
+    }
+    const dtH = Math.max(0.05, Math.min(currentHydrograph.stepH || 1.0, tt / 4.0));
+    try {
+      let attJson = "[]";
+      if (useWorker && worker) {
+        const res = await workerRequest({
+          type: "attenuateHydrograph",
+          wasmUrl: WASM_URL,
+          hydrographJson: currentHydrograph.rawJson,
+          meanTravelTimeH: tt,
+          dtH,
+          numReservoirs: nRes,
+        });
+        attJson = res.attenuatedJson || "[]";
+      } else {
+        const wasm = await loadWasm();
+        if (typeof wasm.attenuateFsmHydrograph === "function") {
+          attJson = wasm.attenuateFsmHydrograph(currentHydrograph.rawJson, tt, dtH, nRes);
+        }
+      }
+      currentHydrograph.attPts = JSON.parse(attJson || "[]");
+      renderHydrographChart(currentHydrograph.rawPts, currentHydrograph.attPts);
+    } catch (_) {
+      // Keep previous curve if live update fails
+    }
+  }
+
   function stepPlayer() {
     if (!player || player.steps.length <= 1) return;
     const pingPong = $("lp-pingpong") ? $("lp-pingpong").checked : true;
@@ -3017,14 +3169,18 @@
     }
 
     const simIdRef = currentSimId;
+    const isDerivAsset =
+      asset === "twiTif" || asset === "handTif" || asset === "dinfTif" || asset === "mfdTif";
     const isMountAsset =
       asset === "mountsGeojson" || asset === "mountLevelTif" || asset === "mountIdTif";
 
     let data;
     if (useWorker) {
-      const hasHandle = isMountAsset
-        ? workerMountsRunId === simIdRef && simIdRef > 0
-        : workerSimRunId === simIdRef && simIdRef > 0;
+      const hasHandle = isDerivAsset
+        ? workerDerivativesRunId === simIdRef && simIdRef > 0
+        : isMountAsset
+          ? workerMountsRunId === simIdRef && simIdRef > 0
+          : workerSimRunId === simIdRef && simIdRef > 0;
       if (!hasHandle) {
         throw new Error(
           "Simulation worker was reset; click Run simulation to regenerate exports.",
@@ -3051,6 +3207,11 @@
           clearProgress();
         }
       }
+    } else if (isDerivAsset) {
+      if (!currentDerivatives || !currentDerivatives[asset]) {
+        throw new Error("No active terrain derivative outputs");
+      }
+      data = currentDerivatives[asset];
     } else if (isMountAsset) {
       if (!currentMounts) throw new Error("No active mount delineation");
       if (asset === "mountsGeojson") data = currentMounts.geojson();
@@ -3087,6 +3248,9 @@
           break;
         case "fsmBasinsCsv":
           data = currentSim.fsmBasinsCsv();
+          break;
+        case "fsmHydrographCsv":
+          data = currentSim.fsmHydrographCsv();
           break;
         case "levelTif":
           data = currentSim.levelTif();
@@ -3375,9 +3539,21 @@
   }
 
   function syncModeFields() {
-    const isInundation = $("lp-mode").value === "inundation";
+    const mode = $("lp-mode").value;
+    const isInundation = mode === "inundation";
+    const isDerivatives = mode === "derivatives";
+    const isFsm = isInundation && ($("lp-routing")?.value || "static") === "fsm";
     document.querySelectorAll("#lidar-playground .lp-inundation-only").forEach((el) => {
       el.hidden = !isInundation;
+    });
+    document.querySelectorAll("#lidar-playground .lp-fsm-only").forEach((el) => {
+      el.hidden = !isFsm;
+    });
+    document.querySelectorAll("#lidar-playground .lp-delineation-only").forEach((el) => {
+      el.hidden = isDerivatives;
+    });
+    document.querySelectorAll("#lidar-playground .lp-derivatives-only").forEach((el) => {
+      el.hidden = !isDerivatives;
     });
   }
 
@@ -3387,6 +3563,11 @@
     const runId = ++nextRunId;
     const mode = $("lp-mode").value;
     const routingMode = $("lp-routing") ? $("lp-routing").value : "static";
+    const delineationMethod = $("lp-delineation") ? $("lp-delineation").value : "level_set";
+    const nashTravelTimeH = Math.max(0, parseFloat($("lp-nash-tt")?.value) || 0);
+    const nashReservoirs = Math.max(1, Math.min(10, parseInt($("lp-nash-n")?.value, 10) || 2));
+    const handThreshold = Math.max(5, parseFloat($("lp-hand-thresh")?.value) || 500);
+    const mfdExponent = Math.max(0.1, parseFloat($("lp-mfd-exp")?.value) || 1.1);
     const kernelSize = Math.max(1, parseInt($("lp-kernel").value, 10) || 1);
     const breachVal = Math.max(0, parseFloat($("lp-breach")?.value) || 0);
     const breachMaxDepth = breachVal > 0 ? breachVal : undefined;
@@ -3409,9 +3590,13 @@
     runBtn.disabled = true;
     activeJobKind = "run";
     const execLabel = useWorker ? "Web Worker" : "WebAssembly";
-    setStatus(
-      `Running ${mode === "inundation" ? "inundation simulation" : "mount delineation"} on ${loadedFile.name} in ${execLabel}...`,
-    );
+    const modeTitle =
+      mode === "inundation"
+        ? "inundation simulation"
+        : mode === "derivatives"
+          ? "terrain derivatives"
+          : "mount delineation";
+    setStatus(`Running ${modeTitle} on ${loadedFile.name} in ${execLabel}...`);
     setProgress(0.08, "Preparing", true);
 
     const stem = loadedFile.name.replace(/\.[^.]+$/, "");
@@ -3427,6 +3612,11 @@
       runoffCoeff,
       scsType2Mm,
       routingMode,
+      delineationMethod,
+      nashTravelTimeH,
+      nashReservoirs,
+      handThreshold,
+      mfdExponent,
     };
 
     try {
@@ -3466,9 +3656,15 @@
           if (mode === "inundation") {
             workerSimRunId = runId;
             workerMountsRunId = 0;
+            workerDerivativesRunId = 0;
+          } else if (mode === "derivatives") {
+            workerDerivativesRunId = runId;
+            workerSimRunId = 0;
+            workerMountsRunId = 0;
           } else {
             workerMountsRunId = runId;
             workerSimRunId = 0;
+            workerDerivativesRunId = 0;
           }
         } catch (workerErr) {
           if (isCancelledError(workerErr) || token !== runToken) {
@@ -3510,6 +3706,7 @@
                   runoffCoeff,
                   scsType2Mm,
                   routingMode,
+                  delineationMethod,
                 )
               : wasm.simulateInundation(
                   loadedFile.bytes,
@@ -3558,6 +3755,64 @@
               typeof sim.fsmMassBalanceJson === "function" ? sim.fsmMassBalanceJson() : "null",
             fsmBasinsJson: typeof sim.fsmBasinsJson === "function" ? sim.fsmBasinsJson() : "[]",
             hasFsmBasinsCsv: typeof sim.fsmBasinsCsv === "function",
+            fsmHydrographJson:
+              typeof sim.fsmHydrographJson === "function" ? sim.fsmHydrographJson() : "[]",
+            hasFsmHydrographCsv: typeof sim.fsmHydrographCsv === "function",
+            fsmHydrographAttJson: (() => {
+              if (
+                routingMode !== "fsm" ||
+                !(nashTravelTimeH > 0) ||
+                typeof sim.fsmHydrographJson !== "function" ||
+                typeof wasm.attenuateFsmHydrograph !== "function"
+              ) {
+                return "[]";
+              }
+              try {
+                const rawJson = sim.fsmHydrographJson();
+                const dt = Math.max(0.05, Math.min(step, nashTravelTimeH / 4.0));
+                return wasm.attenuateFsmHydrograph(rawJson, nashTravelTimeH, dt, nashReservoirs);
+              } catch (_) {
+                return "[]";
+              }
+            })(),
+            delineationMethod,
+          };
+        } else if (mode === "derivatives") {
+          const info = JSON.parse(wasm.rasterInfo(loadedFile.bytes, loadedFile.name));
+          const hill = wasm.hillshadeRgba(loadedFile.bytes, loadedFile.name, 315.0, 45.0, 1.5);
+          const twiTif = wasm.computeTwi(loadedFile.bytes, loadedFile.name);
+          const twiInfo = JSON.parse(wasm.rasterInfo(twiTif, "twi.tif"));
+          const twiRgba = wasm.rasterColorRgba(twiTif, "twi.tif", "blues", false);
+          const handTif = wasm.computeHand(loadedFile.bytes, loadedFile.name, handThreshold);
+          const handInfo = JSON.parse(wasm.rasterInfo(handTif, "hand.tif"));
+          const handRgba = wasm.rasterColorRgba(handTif, "hand.tif", "viridis_r", false);
+          const dinfTif = wasm.dinfFlowAccumulation(loadedFile.bytes, loadedFile.name);
+          const dinfInfo = JSON.parse(wasm.rasterInfo(dinfTif, "dinf_acc.tif"));
+          const dinfRgba = wasm.rasterColorRgba(dinfTif, "dinf_acc.tif", "viridis", true);
+          const mfdTif = wasm.mfdFlowAccumulation(loadedFile.bytes, loadedFile.name, mfdExponent);
+          const mfdInfo = JSON.parse(wasm.rasterInfo(mfdTif, "mfd_acc.tif"));
+          const mfdRgba = wasm.rasterColorRgba(mfdTif, "mfd_acc.tif", "blues", true);
+          if (token !== runToken) return;
+          stopPlayer();
+          releaseSim(true);
+          clearObjectUrls();
+          currentDerivatives = { twiTif, handTif, dinfTif, mfdTif };
+          elapsed = performance.now() - t0;
+          resData = {
+            width: info.width,
+            height: info.height,
+            projection: info.projection || "",
+            hill,
+            twiRgba,
+            handRgba,
+            dinfRgba,
+            mfdRgba,
+            stats: {
+              twi: { min: twiInfo.min, max: twiInfo.max },
+              hand: { min: handInfo.min, max: handInfo.max },
+              dinf: { min: dinfInfo.min, max: dinfInfo.max },
+              mfd: { min: mfdInfo.min, max: mfdInfo.max },
+            },
           };
         } else {
           const hill = wasm.hillshadeRgba(loadedFile.bytes, loadedFile.name, 315.0, 45.0, 1.5);
@@ -3650,7 +3905,11 @@
         if ($("lp-th-depth")) $("lp-th-depth").textContent = "Max Depth";
         $("lp-fig-depth").hidden = false;
         $("lp-fig-fill").hidden = false;
+        if ($("lp-fig-mfd")) $("lp-fig-mfd").hidden = true;
+        if ($("lp-cap-depth")) $("lp-cap-depth").textContent = "Depression Depth (over hillshade)";
         $("lp-cap-level").textContent = "Nested Depression Levels (over hillshade)";
+        if ($("lp-cap-fill")) $("lp-cap-fill").textContent = "Time to Inundation (earliest = brightest)";
+        if ($("lp-table-section")) $("lp-table-section").hidden = false;
         const gifLinkRow = $("lp-gif-link-row");
         if (gifLinkRow) gifLinkRow.hidden = false;
         const gifPreviewLink = $("lp-gif-preview-link");
@@ -3693,8 +3952,26 @@
         drawRgba($("lp-c-fill"), w, h, fill, hill);
 
         const fsmMassBalance = JSON.parse(resData.fsmMassBalanceJson || "null");
+        const fsmHydroRaw = JSON.parse(resData.fsmHydrographJson || "[]");
+        const fsmHydroAtt = JSON.parse(resData.fsmHydrographAttJson || "[]");
+        if (fsmMassBalance && Array.isArray(fsmHydroRaw) && fsmHydroRaw.length >= 2) {
+          currentHydrograph = {
+            rawJson: resData.fsmHydrographJson || "[]",
+            rawPts: fsmHydroRaw,
+            attPts: Array.isArray(fsmHydroAtt) ? fsmHydroAtt : [],
+            stepH: step,
+          };
+          renderHydrographChart(currentHydrograph.rawPts, currentHydrograph.attPts);
+        } else {
+          currentHydrograph = null;
+          renderHydrographChart([], []);
+        }
         const summaryCards = [
           ["Raster Size", `${w} × ${h}`],
+          [
+            "Delineation",
+            resData.delineationMethod === "merge_tree" ? "Merge-Tree" : "Level-Set",
+          ],
           ["Routing", fsmMassBalance !== null ? "Fill-Spill-Merge" : "Static"],
           [
             "Forcing",
@@ -3802,17 +4079,27 @@
           },
         ];
         if (fsmMassBalance && resData.hasFsmBasinsCsv) {
-          const fsmItem = {
-            label: "FSM Basins CSV",
-            filename: `${stem}_fsm_basins.csv`,
-            getData: () => fetchExportAsset("fsmBasinsCsv"),
-            mime: "text/csv",
-          };
+          const fsmItems = [
+            {
+              label: "FSM Basins CSV",
+              filename: `${stem}_fsm_basins.csv`,
+              getData: () => fetchExportAsset("fsmBasinsCsv"),
+              mime: "text/csv",
+            },
+          ];
+          if (resData.hasFsmHydrographCsv) {
+            fsmItems.push({
+              label: "FSM Hydrograph CSV",
+              filename: `${stem}_fsm_hydrograph.csv`,
+              getData: () => fetchExportAsset("fsmHydrographCsv"),
+              mime: "text/csv",
+            });
+          }
           const curveIdx = downloadItems.findIndex((item) => item.label === "Inundation Curve CSV");
           if (curveIdx >= 0) {
-            downloadItems.splice(curveIdx + 1, 0, fsmItem);
+            downloadItems.splice(curveIdx + 1, 0, ...fsmItems);
           } else {
-            downloadItems.push(fsmItem);
+            downloadItems.push(...fsmItems);
           }
         }
         renderDownloads(downloadItems, true, depressions.length > 0);
@@ -3820,6 +4107,76 @@
         renderTable(depressions);
         setStatus(
           `lidar-rs ${versionStr}: simulated ${steps.length} inundation steps across ${depressions.length} nested depressions (${resData.maxLevel} levels) in ${elapsed.toFixed(0)} ms.`,
+        );
+      } else if (mode === "derivatives") {
+        const w = resData.width;
+        const h = resData.height;
+        const { hill, twiRgba, handRgba, dinfRgba, mfdRgba, stats } = resData;
+
+        $("lp-results").hidden = false;
+        $("lp-player-section").hidden = true;
+        if ($("lp-hydrograph-wrap")) $("lp-hydrograph-wrap").hidden = true;
+        if ($("lp-table-section")) $("lp-table-section").hidden = true;
+        const gifLinkRow = $("lp-gif-link-row");
+        if (gifLinkRow) gifLinkRow.hidden = true;
+        const gifWrap = $("lp-gif-wrap");
+        if (gifWrap) gifWrap.hidden = true;
+
+        $("lp-fig-depth").hidden = false;
+        $("lp-fig-fill").hidden = false;
+        if ($("lp-fig-mfd")) $("lp-fig-mfd").hidden = false;
+        if ($("lp-cap-depth")) $("lp-cap-depth").textContent = "Topographic Wetness Index (TWI)";
+        $("lp-cap-level").textContent = `Height Above Nearest Drainage (HAND, threshold=${handThreshold})`;
+        if ($("lp-cap-fill")) $("lp-cap-fill").textContent = "D-infinity Flow Accumulation (log)";
+        if ($("lp-cap-mfd")) $("lp-cap-mfd").textContent = `MFD Flow Accumulation (log, p=${mfdExponent})`;
+
+        drawRgba($("lp-c-hillshade"), w, h, hill, null);
+        drawRgba($("lp-c-depth"), w, h, twiRgba, hill);
+        drawRgba($("lp-c-level"), w, h, handRgba, hill);
+        drawRgba($("lp-c-fill"), w, h, dinfRgba, hill);
+        if ($("lp-c-mfd")) drawRgba($("lp-c-mfd"), w, h, mfdRgba, hill);
+
+        renderSummary([
+          ["Raster Size", `${w} × ${h}`],
+          ["TWI Range", `${stats.twi.min.toFixed(2)} .. ${stats.twi.max.toFixed(2)}`],
+          ["HAND Range", `${stats.hand.min.toFixed(2)} .. ${stats.hand.max.toFixed(2)}`],
+          ["D-inf Max Acc", `${Math.round(stats.dinf.max).toLocaleString()} cells`],
+          ["MFD Max Acc", `${Math.round(stats.mfd.max).toLocaleString()} cells`],
+          ["WASM Runtime", `${elapsed.toFixed(0)} ms`],
+        ]);
+
+        renderDownloads(
+          [
+            {
+              label: "TWI GeoTIFF",
+              filename: `${stem}_twi.tif`,
+              getData: () => fetchExportAsset("twiTif"),
+              mime: "image/tiff",
+            },
+            {
+              label: "HAND GeoTIFF",
+              filename: `${stem}_hand.tif`,
+              getData: () => fetchExportAsset("handTif"),
+              mime: "image/tiff",
+            },
+            {
+              label: "D-infinity Accumulation GeoTIFF",
+              filename: `${stem}_dinf_acc.tif`,
+              getData: () => fetchExportAsset("dinfTif"),
+              mime: "image/tiff",
+            },
+            {
+              label: "MFD Accumulation GeoTIFF",
+              filename: `${stem}_mfd_acc.tif`,
+              getData: () => fetchExportAsset("mfdTif"),
+              mime: "image/tiff",
+            },
+          ],
+          false,
+        );
+
+        setStatus(
+          `lidar-rs ${versionStr}: computed TWI, HAND, D-infinity, and MFD terrain derivatives (${w}×${h}) in ${elapsed.toFixed(0)} ms.`,
         );
       } else {
         const w = resData.width;
@@ -3836,6 +4193,9 @@
         if ($("lp-player-heading")) $("lp-player-heading").textContent = "Interactive Mount / Canopy Hierarchy";
         if ($("lp-player-bar")) $("lp-player-bar").hidden = true;
         if ($("lp-chart-wrap")) $("lp-chart-wrap").hidden = true;
+        if ($("lp-hydrograph-wrap")) $("lp-hydrograph-wrap").hidden = true;
+        if ($("lp-table-section")) $("lp-table-section").hidden = false;
+        if ($("lp-fig-mfd")) $("lp-fig-mfd").hidden = true;
         if ($("lp-tree-title")) $("lp-tree-title").textContent = "Mount Tree Graph";
         if ($("lp-tree-desc")) {
           $("lp-tree-desc").textContent =
@@ -4049,6 +4409,9 @@
     }
 
     $("lp-mode").addEventListener("change", syncModeFields);
+    if ($("lp-routing")) $("lp-routing").addEventListener("change", syncModeFields);
+    if ($("lp-nash-tt")) $("lp-nash-tt").addEventListener("change", () => refreshNashAttenuation());
+    if ($("lp-nash-n")) $("lp-nash-n").addEventListener("change", () => refreshNashAttenuation());
     $("lp-run").addEventListener("click", runAnalysis);
     $("lp-sample-dem").addEventListener("click", () => loadSample("dem"));
     const sampleClsa = $("lp-sample-clsa");
@@ -4349,6 +4712,9 @@
       if (!player) return;
       if (player.kind !== "mounts") {
         renderInundationChart();
+        if (currentHydrograph) {
+          renderHydrographChart(currentHydrograph.rawPts, currentHydrograph.attPts);
+        }
       }
       renderDepressionTree();
       if (player.kind !== "mounts" && player.selectedDepId > 0) {
