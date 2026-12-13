@@ -3321,7 +3321,6 @@ fn stream_pointcloud_aoi_impl(
     Ok(reader.read(&read_opts)?)
 }
 
-#[cfg(feature = "pointcloud")]
 fn validate_remote_url_public_dns(url: &str) -> Result<()> {
     let uri: ureq::http::Uri = url
         .parse()
@@ -3347,6 +3346,17 @@ fn validate_remote_url_public_dns(url: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validates that `url` is a public `https://` URL and that its DNS resolution contains
+/// no loopback, private, link-local, or reserved IP addresses.
+pub(crate) fn validate_remote_https_url_and_dns(url: &str) -> Result<()> {
+    if !is_safe_https_download_url(url) {
+        return Err(Error::InvalidArgument(
+            "remote URL must be a safe public https:// URL".into(),
+        ));
+    }
+    validate_remote_url_public_dns(url)
 }
 
 /// Streams only the octree chunks overlapping an Area of Interest from a remote public HTTPS
@@ -3390,6 +3400,48 @@ pub fn stream_remote_pointcloud_to_file(
         &terrio::pointcloud::PointWriteOptions::default(),
     )?;
     Ok(n)
+}
+
+/// Streams an AOI from a remote COPC/EPT dataset via HTTP range requests and builds a
+/// tiled Digital Terrain Model (DTM) GeoTIFF/COG on disk.
+///
+/// Validates `stream_opts.source_url` as a public `https://` URL before streaming.
+#[cfg(feature = "pointcloud")]
+pub fn lidar_to_dtm_tiled_remote_aoi(
+    stream_opts: &EptStreamOptions,
+    out_tif: impl AsRef<Path>,
+    tiled_opts: &crate::pointcloud::TiledPointCloudOptions,
+) -> Result<(usize, usize)> {
+    let tmp = tempfile::tempdir()?;
+    let stage_las = tmp.path().join("remote_aoi.las");
+    let count = stream_remote_pointcloud_to_file(stream_opts, &stage_las)?;
+    if count == 0 {
+        return Err(Error::InvalidArgument(
+            "remote COPC/EPT AOI returned zero points".into(),
+        ));
+    }
+    crate::pointcloud::lidar_to_dtm_tiled(&stage_las, out_tif, tiled_opts)
+}
+
+/// Streams an AOI from a remote COPC/EPT dataset via HTTP range requests and builds a
+/// tiled Canopy Height Model (CHM) GeoTIFF/COG on disk.
+///
+/// Validates `stream_opts.source_url` as a public `https://` URL before streaming.
+#[cfg(feature = "pointcloud")]
+pub fn lidar_to_chm_tiled_remote_aoi(
+    stream_opts: &EptStreamOptions,
+    out_tif: impl AsRef<Path>,
+    tiled_opts: &crate::pointcloud::TiledPointCloudOptions,
+) -> Result<(usize, usize)> {
+    let tmp = tempfile::tempdir()?;
+    let stage_las = tmp.path().join("remote_aoi.las");
+    let count = stream_remote_pointcloud_to_file(stream_opts, &stage_las)?;
+    if count == 0 {
+        return Err(Error::InvalidArgument(
+            "remote COPC/EPT AOI returned zero points".into(),
+        ));
+    }
+    crate::pointcloud::lidar_to_chm_tiled(&stage_las, out_tif, tiled_opts)
 }
 
 #[cfg(test)]

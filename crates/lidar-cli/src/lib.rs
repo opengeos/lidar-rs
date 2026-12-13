@@ -3583,6 +3583,7 @@ fn dispatch(
                 write_gpkg,
                 breach,
                 compress,
+                ..Default::default()
             };
             let control = make_progress_control(verbosity);
             let res = delineate_depressions_tiled_with_control(

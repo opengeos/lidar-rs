@@ -4240,6 +4240,7 @@ fn delineate_depressions_tiled<'py>(
         write_gpkg,
         breach: None,
         compress,
+        ..Default::default()
     };
     let res = py
         .detach(move || {
