@@ -1011,6 +1011,15 @@ fn merge_and_export_tiled(
             }
         };
 
+        struct StageFilesGuard(Vec<PathBuf>);
+        impl Drop for StageFilesGuard {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let mut stage_guard = StageFilesGuard(Vec::new());
         let mut cog_conversions: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut id_writer = if outputs.write_rasters {
             let (write_p, final_p) = target_path("depression_id.tif");
@@ -1020,6 +1029,7 @@ fn merge_and_export_tiled(
             let header = build_streaming_header(meta, DataType::I32, 0.0)?;
             let w = GeoTiffWriter::create(p_str, &header, &write_opts)?;
             if outputs.cog {
+                stage_guard.0.push(write_p.clone());
                 cog_conversions.push((write_p, final_p.clone()));
             }
             depression_id_tif = Some(final_p);
@@ -1035,6 +1045,7 @@ fn merge_and_export_tiled(
             let header = build_streaming_header(meta, DataType::I32, 0.0)?;
             let w = GeoTiffWriter::create(p_str, &header, &write_opts)?;
             if outputs.cog {
+                stage_guard.0.push(write_p.clone());
                 cog_conversions.push((write_p, final_p.clone()));
             }
             depression_level_tif = Some(final_p);
@@ -1050,6 +1061,7 @@ fn merge_and_export_tiled(
             let header = build_streaming_header(meta, DataType::F64, 0.0)?;
             let w = GeoTiffWriter::create(p_str, &header, &write_opts)?;
             if outputs.cog {
+                stage_guard.0.push(write_p.clone());
                 cog_conversions.push((write_p, final_p.clone()));
             }
             depth_tif = Some(final_p);
@@ -1187,7 +1199,7 @@ fn merge_and_export_tiled(
         }
 
         for (stage_p, final_p) in &cog_conversions {
-            let conv_res = crate::raster_ops::image_to_cog(
+            crate::raster_ops::image_to_cog(
                 stage_p,
                 final_p,
                 if outputs.compress {
@@ -1195,10 +1207,9 @@ fn merge_and_export_tiled(
                 } else {
                     Some("NONE")
                 },
-            );
-            let _ = fs::remove_file(stage_p);
-            conv_res?;
+            )?;
         }
+        drop(stage_guard);
 
         if let Some(full_id) = full_id_for_vectors {
             let mut id_arr = Array2D::from_vec(width, height, full_id)?;
@@ -1522,12 +1533,20 @@ pub fn delineate_depressions_tiled_with_control(
         out_paths.push(fgb_path.as_path());
     }
 
+    let is_http_scheme = |s: &str| {
+        s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    };
+    let is_https_scheme = |s: &str| {
+        s.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    };
     let is_remote_url = in_dem
         .to_str()
-        .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"));
+        .is_some_and(|s| is_https_scheme(s) || is_http_scheme(s));
     if is_remote_url {
         let url_str = in_dem.to_str().unwrap_or_default();
-        if url_str.starts_with("http://") {
+        if is_http_scheme(url_str) {
             return Err(Error::InvalidArgument(
                 "remote COG URLs must use https://".into(),
             ));

@@ -3285,7 +3285,6 @@ fn stream_pointcloud_aoi_impl(
     Ok(reader.read(&read_opts)?)
 }
 
-#[cfg(feature = "pointcloud")]
 fn validate_remote_url_public_dns(url: &str) -> Result<()> {
     let uri: ureq::http::Uri = url
         .parse()
