@@ -847,7 +847,7 @@ fn call_preview(
                 }
             }
         }
-        let mut oversized_preview = false;
+        let mut preview_unavailable = false;
         match png {
             Some(bytes) => {
                 content.push(json!({
@@ -857,7 +857,7 @@ fn call_preview(
                 }));
             }
             None => {
-                oversized_preview = true;
+                preview_unavailable = true;
                 content.push(json!({
                     "type": "text",
                     "text": format!(
@@ -867,7 +867,7 @@ fn call_preview(
                 }));
             }
         }
-        if oversized_preview {
+        if preview_unavailable {
             res["isError"] = Value::Bool(true);
         }
     }

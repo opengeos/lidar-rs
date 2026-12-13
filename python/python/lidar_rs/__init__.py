@@ -2024,7 +2024,11 @@ def delineate_depressions_merge_tree(
     crs: str | None = None,
     dem_no_data: float | None = None,
 ) -> MergeTreeResult:
-    """Delineate exact bottom-up Union-Find merge-tree depressions and continuous rating curves."""
+    """Delineate exact bottom-up Union-Find merge-tree depressions and continuous rating curves.
+
+    Pass `dem_no_data` to specify the NoData sentinel for `dem_arr` independently of `sink_arr`
+    (when omitted, `dem_arr`'s own adapter NoData is used instead of inheriting `sink_arr`'s).
+    """
     arr, gt, resolved_crs, nd = extract_spatial_array(
         sink_arr, geotransform=geotransform, crs=crs, no_data=no_data
     )
@@ -2360,15 +2364,21 @@ def classify_embankment_artifacts(
         dep_crs = (
             str(depressions["crs"]) if depressions.get("crs") is not None else None
         )
-        if gt is not None or resolved_crs is not None:
-            _check_aux_grid_alignment(
-                "depressions",
-                dep_gt,
-                dep_crs,
-                gt,
-                resolved_crs,
-                dem_shape=(int(arr.shape[0]), int(arr.shape[1])),
-                cell_size=float(cell_size),
+        if (
+            gt is not None
+            and dep_gt is not None
+            and not np.allclose(dep_gt, gt, rtol=0.0, atol=1e-6)
+        ):
+            raise ValueError(
+                f"depressions geotransform {dep_gt} does not match sink geotransform {gt}"
+            )
+        if (
+            resolved_crs is not None
+            and dep_crs is not None
+            and dep_crs.strip() != resolved_crs.strip()
+        ):
+            raise ValueError(
+                f"depressions CRS {dep_crs!r} does not match sink CRS {resolved_crs!r}"
             )
         if gt is None and dep_gt is not None:
             gt = dep_gt
@@ -2441,15 +2451,21 @@ def compute_rating_curves(
         )
         raw_crs = depressions.get("crs")
         dep_crs = str(raw_crs) if raw_crs is not None else None
-        if gt is not None or resolved_crs is not None:
-            _check_aux_grid_alignment(
-                "depressions",
-                dep_gt,
-                dep_crs,
-                gt,
-                resolved_crs,
-                dem_shape=(int(arr.shape[0]), int(arr.shape[1])),
-                cell_size=float(cell_size),
+        if (
+            gt is not None
+            and dep_gt is not None
+            and not np.allclose(dep_gt, gt, rtol=0.0, atol=1e-6)
+        ):
+            raise ValueError(
+                f"depressions geotransform {dep_gt} does not match sink geotransform {gt}"
+            )
+        if (
+            resolved_crs is not None
+            and dep_crs is not None
+            and dep_crs.strip() != resolved_crs.strip()
+        ):
+            raise ValueError(
+                f"depressions CRS {dep_crs!r} does not match sink CRS {resolved_crs!r}"
             )
         if gt is None and dep_gt is not None:
             gt = dep_gt
@@ -2764,7 +2780,9 @@ def run_pipeline(
 ) -> PipelineResult:
     """Run the all-in-one in-memory hydrology pipeline from a raw DEM file to GeoPackage, CSV, GraphML, and rasters.
 
-    Set `routing="fsm"` for dynamic Fill-Spill-Merge cascade mass-balance routing.
+    Set `routing="fsm"` for dynamic Fill-Spill-Merge cascade mass-balance routing (which also
+    populates `fsm_hydrograph_csv` in the returned dictionary). Pass `green_ampt=(ks_cm_h,
+    psi_cm, theta_d)` to use Green-Ampt infiltration during FSM routing.
     """
     ga_tuple = (
         (float(green_ampt[0]), float(green_ampt[1]), float(green_ampt[2]))

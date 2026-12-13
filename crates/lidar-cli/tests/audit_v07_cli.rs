@@ -88,9 +88,11 @@ fn dinf_mfd_twi_hand_create_parent_dirs_and_guard_collisions() {
         .unwrap();
     assert!(!alias.status.success());
 
-    // dinf and twi create missing nested parent directories.
+    // dinf, mfd, twi, and hand create missing nested parent directories.
     let nested_dir = tmp.path().join("nested/sub/dinf_dir.tif");
+    let nested_mfd = tmp.path().join("nested_mfd/sub/mfd.tif");
     let nested_twi = tmp.path().join("nested2/sub/twi.tif");
+    let nested_hand = tmp.path().join("nested_hand/sub/hand.tif");
     let ok1 = Command::new(lidar_bin())
         .args(["dinf"])
         .arg(&dem)
@@ -105,6 +107,19 @@ fn dinf_mfd_twi_hand_create_parent_dirs_and_guard_collisions() {
     );
     assert!(nested_dir.exists());
 
+    let ok_mfd = Command::new(lidar_bin())
+        .args(["mfd"])
+        .arg(&dem)
+        .arg(&nested_mfd)
+        .output()
+        .unwrap();
+    assert!(
+        ok_mfd.status.success(),
+        "mfd nested dir failed: {}",
+        String::from_utf8_lossy(&ok_mfd.stderr)
+    );
+    assert!(nested_mfd.exists());
+
     let ok2 = Command::new(lidar_bin())
         .args(["twi"])
         .arg(&dem)
@@ -117,6 +132,19 @@ fn dinf_mfd_twi_hand_create_parent_dirs_and_guard_collisions() {
         String::from_utf8_lossy(&ok2.stderr)
     );
     assert!(nested_twi.exists());
+
+    let ok_hand = Command::new(lidar_bin())
+        .args(["hand"])
+        .arg(&dem)
+        .arg(&nested_hand)
+        .output()
+        .unwrap();
+    assert!(
+        ok_hand.status.success(),
+        "hand nested dir failed: {}",
+        String::from_utf8_lossy(&ok_hand.stderr)
+    );
+    assert!(nested_hand.exists());
 
     // mean-filter and flip-dem reject in-place input == output overwrite.
     let dem_copy = tmp.path().join("dem_copy.tif");

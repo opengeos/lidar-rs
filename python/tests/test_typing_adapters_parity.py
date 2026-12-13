@@ -1620,3 +1620,34 @@ def test_v07_python_correctness_and_parity_regressions(tmp_path: Path) -> None:
     dsm_out = tmp_path / "dsm_first.tif"
     w, h = lidar_rs.lidar_to_dsm(las_path, dsm_out, resolution=1.0, return_kinds="single")
     assert w > 0 and h > 0 and dsm_out.exists()
+
+    # 6. compute_rating_curves inherits real geotransform from depressions when sink is a bare NumPy array with crs,
+    #    while rejecting conflicting geotransforms or CRSs when both sides specify them.
+    dep_with_meta = {
+        "depression_id": mt["depression_id"],
+        "depression_level": mt["depression_level"],
+        "depressions": mt["depressions"],
+        "geotransform": (500_000.0, 2.0, 0.0, 4_500_014.0, 0.0, -2.0),
+        "crs": "EPSG:32615",
+    }
+    curves = lidar_rs.compute_rating_curves(
+        sink,
+        depressions=dep_with_meta,
+        interval=0.5,
+        min_size=1,
+        min_depth=0.5,
+        no_data=0.0,
+        crs="EPSG:32615",
+    )
+    assert len(curves) >= 1
+    with pytest.raises(ValueError, match="depressions geotransform"):
+        lidar_rs.compute_rating_curves(
+            sink,
+            depressions=dep_with_meta,
+            interval=0.5,
+            min_size=1,
+            min_depth=0.5,
+            no_data=0.0,
+            geotransform=(500_100.0, 2.0, 0.0, 4_500_014.0, 0.0, -2.0),
+            crs="EPSG:32615",
+        )
