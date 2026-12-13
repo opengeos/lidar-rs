@@ -58,7 +58,38 @@ function Install-Lidar {
     $base = $env:LIDAR_DOWNLOAD_URL
     if (-not $base) { $base = "https://github.com/$repo/releases/download/$version" }
     $base = $base.TrimEnd("/")
+    if ($base -notmatch '^https://') {
+        throw "Refusing insecure download URL '$base': HTTPS is required"
+    }
     $name = "lidar-cli-$version-$target"
+
+    function Invoke-HttpsDownload([string]$Url, [string]$OutFile) {
+        $current = $Url
+        for ($hop = 0; $hop -le 5; $hop++) {
+            if ($current -notmatch '^https://') {
+                throw "Refusing redirect to non-HTTPS URL '$current'"
+            }
+            $req = [System.Net.HttpWebRequest]::Create($current)
+            $req.AllowAutoRedirect = $false
+            $resp = $req.GetResponse()
+            try {
+                $code = [int]$resp.StatusCode
+                if ($code -ge 300 -and $code -lt 400) {
+                    $loc = $resp.Headers["Location"]
+                    if (-not $loc) { throw "Redirect without Location header from $current" }
+                    $current = ([System.Uri]::new([System.Uri]$current, $loc)).AbsoluteUri
+                    continue
+                }
+                $inStream = $resp.GetResponseStream()
+                $outStream = [System.IO.File]::Create($OutFile)
+                try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose(); $inStream.Dispose() }
+                return
+            } finally {
+                $resp.Close()
+            }
+        }
+        throw "Too many redirects while downloading $Url"
+    }
 
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
     New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -66,8 +97,8 @@ function Install-Lidar {
         Write-Host "lidar-installer: downloading lidar $version for $target"
         $zip = Join-Path $tmp "$name.zip"
         try {
-            Invoke-WebRequest "$base/$name.zip" -OutFile $zip -UseBasicParsing
-            Invoke-WebRequest "$base/$name.zip.sha256" -OutFile "$zip.sha256" -UseBasicParsing
+            Invoke-HttpsDownload "$base/$name.zip" $zip
+            Invoke-HttpsDownload "$base/$name.zip.sha256" "$zip.sha256"
         } catch {
             throw "Could not download lidar $version for $target ($($_.Exception.Message)); install it with pip install lidar-rs or cargo install lidar-cli"
         }
@@ -82,27 +113,29 @@ function Install-Lidar {
         Expand-Archive $zip -DestinationPath $tmp
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         $dst = Join-Path $installDir "lidar.exe"
-        $stage = Join-Path $installDir "lidar.tmp.exe"
+        $stage = Join-Path $installDir ("lidar." + [System.IO.Path]::GetRandomFileName() + ".exe")
         $old = Join-Path $installDir "lidar.exe.old"
-        Copy-Item (Join-Path $tmp "$name\lidar.exe") $stage -Force
         try {
-            & $stage --version | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
-        } catch {
-            Remove-Item $stage -Force -ErrorAction SilentlyContinue
-            throw "The downloaded lidar.exe does not run ($($_.Exception.Message))"
+            Copy-Item (Join-Path $tmp "$name\lidar.exe") $stage -Force
+            try {
+                & $stage --version | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
+            } catch {
+                throw "The downloaded lidar.exe does not run ($($_.Exception.Message))"
+            }
+            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $dst) { Move-Item $dst $old -Force }
+            try {
+                Move-Item $stage $dst -Force
+            } catch {
+                if (Test-Path $old) { Move-Item $old $dst -Force -ErrorAction SilentlyContinue }
+                throw
+            }
+            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+            Write-Host "lidar-installer: installed $dst"
+        } finally {
+            if (Test-Path $stage) { Remove-Item $stage -Force -ErrorAction SilentlyContinue }
         }
-        if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $dst) { Move-Item $dst $old -Force }
-        try {
-            Move-Item $stage $dst -Force
-        } catch {
-            Remove-Item $stage -Force -ErrorAction SilentlyContinue
-            if (Test-Path $old) { Move-Item $old $dst -Force -ErrorAction SilentlyContinue }
-            throw
-        }
-        if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-        Write-Host "lidar-installer: installed $dst"
     } finally {
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
