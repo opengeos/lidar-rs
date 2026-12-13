@@ -53,7 +53,7 @@ use crate::inundation::{
     validate_options_with_hyetograph,
 };
 use crate::progress::ExecutionControl;
-use crate::region::{crs_metric_basis, safe_crs_metric_basis};
+use crate::region::safe_crs_metric_basis;
 use crate::slicing::{InMemoryDepressions, NestedDepression};
 
 /// Time tolerance in hours for deciding whether an event falls within the storm duration.
@@ -2317,6 +2317,11 @@ fn simulate_fill_spill_merge_impl(
             }
 
             if topology_dirty {
+                let merge_ga_dt_h = if seg_dt.is_finite() {
+                    (t_seg_end - t_cur).max(seg_dt)
+                } else {
+                    t_seg_end - t_cur
+                };
                 resolve_merges_and_cycles(
                     &mut basins,
                     &id_to_idx,
@@ -2325,7 +2330,7 @@ fn simulate_fill_spill_merge_impl(
                     t_cur,
                     in_storm_window,
                     green_ampt,
-                    t_seg_end - t_cur,
+                    merge_ga_dt_h,
                     &mut num_merge_events,
                     &mut fill_time_data,
                     &mut cycle_color,
@@ -2943,7 +2948,8 @@ pub fn estimate_mean_travel_time_h(
     if spill_paths.is_empty() {
         return Ok(0.0);
     }
-    let (vx_m, vy_m, _) = crs_metric_basis(projection, geotransform, width, height);
+    let (vx_m, vy_m, _, _, _) =
+        crate::region::safe_crs_metric_basis(projection, geotransform, width, height);
     let mut total_len_m = 0.0f64;
     let mut count = 0usize;
     for sp in spill_paths {
@@ -3385,14 +3391,28 @@ pub fn compute_fsm_hazard_rasters(
     let mut pref_v: Vec<f64> = Vec::new();
 
     for (idx, d) in depressions.depressions.iter().enumerate() {
+        let fidx_opt = fsm_idx_by_id.get(&d.id).copied();
+        let unmerged_waiting_parent = !d.children_ids.is_empty()
+            && fidx_opt.is_some_and(|fi| {
+                fsm.basin_activation_time_h
+                    .get(fi)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|at| at > storm_duration_h + STORM_TIME_EPS_H)
+            });
+
         desc_ids.clear();
-        stack.clear();
-        stack.push(d.id);
-        while let Some(cid) = stack.pop() {
-            if desc_ids.insert(cid)
-                && let Some(kids) = children_map.get(&cid)
-            {
-                stack.extend(kids.iter().copied());
+        if unmerged_waiting_parent {
+            desc_ids.insert(d.id);
+        } else {
+            stack.clear();
+            stack.push(d.id);
+            while let Some(cid) = stack.pop() {
+                if desc_ids.insert(cid)
+                    && let Some(kids) = children_map.get(&cid)
+                {
+                    stack.extend(kids.iter().copied());
+                }
             }
         }
         elevs.clear();
@@ -3421,7 +3441,6 @@ pub fn compute_fsm_hazard_rasters(
                 sum_z_above_min += elevs[i] - z0;
             }
 
-            let fidx_opt = fsm_idx_by_id.get(&d.id).copied();
             let (peak_vol, cap_m3) = if let Some(fidx) = fidx_opt {
                 let summary = &fsm.basins[fidx];
                 let pv = if is_subwindow && has_history {

@@ -14,7 +14,6 @@ use richdem::{Array2D, DemNum, load_raster, save_raster};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::region::affine_basis;
 
 /// Reflects an out-of-bounds index `idx` into `0..len` using SciPy's
 /// `mode='reflect'` boundary condition (`d c b a | a b c d | d c b a`).
@@ -1558,8 +1557,9 @@ pub fn feature_preserving_smoothing(
         return Ok(dem.clone());
     }
 
-    // Full 2x2 affine basis: col step vx = (a, d), row step vy = (b, e).
-    let (vx, vy, _) = affine_basis(&dem.geotransform);
+    // Full 2x2 CRS-aware metric affine basis: col step vx = (a, d), row step vy = (b, e) in meters.
+    let (vx, vy, _, _, _) =
+        crate::region::safe_crs_metric_basis(&dem.projection, &dem.geotransform, w, h);
     let (a, d) = vx;
     let (b, e) = vy;
     let det = a * e - b * d;
@@ -1750,8 +1750,11 @@ pub fn feature_preserving_smoothing(
                         continue;
                     }
                     let j = ny_i as usize * w + nx_i as usize;
+                    if is_missing_val(no_data, src[j]) {
+                        continue;
+                    }
                     let zj = cur_ref[j];
-                    if is_missing_val(no_data, zj) {
+                    if !zj.is_finite() {
                         continue;
                     }
                     let nj = sn_ref[j];
@@ -1799,6 +1802,9 @@ pub fn feature_preserving_smoothing(
                 };
                 if let Some(max_dz) = max_dz_opt {
                     z_new = z_new.clamp(z0 - max_dz, z0 + max_dz);
+                }
+                if no_data.is_finite() && z_new.rd_eq(no_data) {
+                    z_new = z_new.next_down();
                 }
                 *slot = z_new;
             }

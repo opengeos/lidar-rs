@@ -155,6 +155,21 @@ struct DinfCell {
     w2: f64,
 }
 
+fn validate_raw_geotransform_spacing(gt: &[f64; 6], is_geographic: bool) -> Result<()> {
+    let valid_affine = gt[1].is_finite()
+        && gt[2].is_finite()
+        && gt[4].is_finite()
+        && gt[5].is_finite()
+        && (gt[1] * gt[5] - gt[2] * gt[4]).abs() > 1e-18;
+    let valid_origin = !is_geographic || (gt[0].is_finite() && gt[3].is_finite());
+    if !valid_affine || !valid_origin {
+        return Err(Error::InvalidArgument(
+            "DEM geotransform or CRS produced non-finite or non-positive cell spacing".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn checked_derivative_cell_scale(dem: &Array2D<f64>) -> Result<(f64, f64, f64)> {
     let scale = crs_metric_scale(
         &dem.projection,
@@ -162,13 +177,23 @@ fn checked_derivative_cell_scale(dem: &Array2D<f64>) -> Result<(f64, f64, f64)> 
         dem.width(),
         dem.height(),
     );
+    validate_raw_geotransform_spacing(&dem.geotransform, scale.is_geographic)?;
+    // Geographic CRSs have degree horizontal spacing with meter vertical elevations, so
+    // convert horizontal spacing to meters; projected CRSs (e.g. meters or State Plane feet)
+    // share horizontal/vertical units so slopes `dz / dx` remain dimensionless in native units.
     let (dx, dy, area) = if scale.is_geographic {
         (scale.cell_width_m, scale.cell_height_m, scale.cell_area_m2)
     } else {
         let (vx, vy, cell_area) = crate::region::affine_basis(&dem.geotransform);
         (vx.0.hypot(vx.1), vy.0.hypot(vy.1), cell_area)
     };
-    if !dx.is_finite() || !dy.is_finite() || !area.is_finite() || dx <= 0.0 || dy <= 0.0 {
+    if !dx.is_finite()
+        || !dy.is_finite()
+        || !area.is_finite()
+        || dx <= 0.0
+        || dy <= 0.0
+        || area <= 0.0
+    {
         return Err(Error::InvalidArgument(
             "DEM geotransform or CRS produced non-finite or non-positive cell spacing".into(),
         ));
@@ -685,6 +710,7 @@ pub fn compute_twi(dem: &Array2D<f64>, flow_acc: Option<&Array2D<f64>>) -> Resul
     let out_nd = safe_nodata(z_nd, -1000.0);
     // Compute SI metric SCA via crs_metric_scale (dinf solver validates native/geographic spacing).
     let metric = crs_metric_scale(&dem.projection, &dem.geotransform, w, h);
+    validate_raw_geotransform_spacing(&dem.geotransform, metric.is_geographic)?;
     if !metric.cell_width_m.is_finite()
         || !metric.cell_height_m.is_finite()
         || !metric.cell_area_m2.is_finite()

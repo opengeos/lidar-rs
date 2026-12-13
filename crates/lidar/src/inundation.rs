@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::catchment::{
     CatchmentHierarchyRecord, d8_flow_directions_resolved,
-    delineate_catchment_hierarchy_weighted_with_flowdirs,
-    delineate_catchment_hierarchy_with_flowdirs, write_catchment_hierarchy_csv,
+    delineate_catchment_hierarchy_weighted_with_flowdirs_mode,
+    delineate_catchment_hierarchy_with_flowdirs, delineate_catchment_hierarchy_with_flowdirs_mode,
+    write_catchment_hierarchy_csv,
 };
 use crate::conditioning::{BreachOptions, BurnCulvertsOptions, breach_depressions, burn_culverts};
 use crate::error::{Error, Result};
@@ -1785,13 +1786,24 @@ pub fn alternating_block_hyetograph(
         }
         let dur_h = (k + 1) as f64 * time_step_h;
         let cum_cm = intensity * dur_h;
+        if !cum_cm.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "IDF cumulative rainfall overflowed at step {k}"
+            )));
+        }
         if cum_cm + 1e-12 < prev_cum_cm {
             return Err(Error::InvalidArgument(format!(
                 "IDF cumulative rainfall decreased at step {k}: {cum_cm:.6} cm < {prev_cum_cm:.6} cm"
             )));
         }
         let inc_cm = (cum_cm - prev_cum_cm).max(0.0);
-        blocks_cm_h.push(inc_cm / time_step_h);
+        let block_intensity = inc_cm / time_step_h;
+        if !block_intensity.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "alternating-block intensity overflowed at step {k}"
+            )));
+        }
+        blocks_cm_h.push(block_intensity);
         prev_cum_cm = cum_cm.max(prev_cum_cm);
     }
 
@@ -3242,14 +3254,20 @@ pub fn run_full_pipeline_in_memory_with_control(
         Some("Computing D8 flow directions and catchment hierarchy".into()),
     );
     let flowdirs = d8_flow_directions_resolved(&sinks.dem_refined)?;
+    let (cat_topo, cat_inclusive_min) = match options.delineation_method {
+        DelineationMethod::LevelSet => (Topology::D4, false),
+        DelineationMethod::MergeTree => (Topology::D8, true),
+    };
     let (catchment_hierarchy, weighted_catchment_hierarchy, catchment_records) =
         if options.routing == RoutingMode::Static && options.forcing.runoff_coeff.is_some() {
-            let w_res = delineate_catchment_hierarchy_weighted_with_flowdirs(
+            let w_res = delineate_catchment_hierarchy_weighted_with_flowdirs_mode(
                 &sinks.dem_refined,
                 &depressions.depression_level,
                 sim_opts.min_size,
                 options.forcing.runoff_coeff,
                 &flowdirs,
+                cat_topo,
+                cat_inclusive_min,
             )?;
             (
                 w_res.unweighted_catchment_hierarchy,
@@ -3257,11 +3275,13 @@ pub fn run_full_pipeline_in_memory_with_control(
                 w_res.records,
             )
         } else {
-            let (ch, recs) = delineate_catchment_hierarchy_with_flowdirs(
+            let (ch, recs) = delineate_catchment_hierarchy_with_flowdirs_mode(
                 &sinks.dem_refined,
                 &depressions.depression_level,
                 sim_opts.min_size,
                 &flowdirs,
+                cat_topo,
+                cat_inclusive_min,
             )?;
             (ch, None, recs)
         };
@@ -3777,14 +3797,20 @@ pub fn run_pipeline_with_control(
         None => None,
     };
     let flowdirs = d8_flow_directions_resolved(&sinks.dem_refined)?;
+    let (cat_topo, cat_inclusive_min) = match options.delineation_method {
+        DelineationMethod::LevelSet => (Topology::D4, false),
+        DelineationMethod::MergeTree => (Topology::D8, true),
+    };
     let (catchment_hierarchy, weighted_catchment_hierarchy, catchment_records) =
         if options.routing == RoutingMode::Static && rc_arr.is_some() {
-            let w_res = delineate_catchment_hierarchy_weighted_with_flowdirs(
+            let w_res = delineate_catchment_hierarchy_weighted_with_flowdirs_mode(
                 &sinks.dem_refined,
                 &depressions.depression_level,
                 sim_opts.min_size,
                 rc_arr.as_ref(),
                 &flowdirs,
+                cat_topo,
+                cat_inclusive_min,
             )?;
             (
                 w_res.unweighted_catchment_hierarchy,
@@ -3792,11 +3818,13 @@ pub fn run_pipeline_with_control(
                 w_res.records,
             )
         } else {
-            let (ch, recs) = delineate_catchment_hierarchy_with_flowdirs(
+            let (ch, recs) = delineate_catchment_hierarchy_with_flowdirs_mode(
                 &sinks.dem_refined,
                 &depressions.depression_level,
                 sim_opts.min_size,
                 &flowdirs,
+                cat_topo,
+                cat_inclusive_min,
             )?;
             (ch, None, recs)
         };

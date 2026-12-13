@@ -899,7 +899,8 @@ fn build_region_merge_tree(
         m20: f64,
         m02: f64,
         m11: f64,
-        mean_z: f64,
+        min_z: f64,
+        mean_above_min: f64,
         r0: usize,
         c0: usize,
         r1: usize,
@@ -914,7 +915,8 @@ fn build_region_merge_tree(
                 m20: 0.0,
                 m02: 0.0,
                 m11: 0.0,
-                mean_z: 0.0,
+                min_z: f64::INFINITY,
+                mean_above_min: 0.0,
                 r0: usize::MAX,
                 c0: usize::MAX,
                 r1: 0,
@@ -932,11 +934,14 @@ fn build_region_merge_tree(
             let n_ab = self.n + other.n;
             let dr = other.mean_r - self.mean_r;
             let dc = other.mean_c - self.mean_c;
-            let dz = other.mean_z - self.mean_z;
             let w_ab = (self.n * other.n) / n_ab;
             self.mean_r += dr * (other.n / n_ab);
             self.mean_c += dc * (other.n / n_ab);
-            self.mean_z += dz * (other.n / n_ab);
+            let new_min = self.min_z.min(other.min_z);
+            let a_mean = self.mean_above_min + (self.min_z - new_min);
+            let b_mean = other.mean_above_min + (other.min_z - new_min);
+            self.mean_above_min = a_mean + (b_mean - a_mean) * (other.n / n_ab);
+            self.min_z = new_min;
             self.m20 += other.m20 + dr * dr * w_ab;
             self.m02 += other.m02 + dc * dc * w_ab;
             self.m11 += other.m11 + dr * dc * w_ab;
@@ -1020,7 +1025,7 @@ fn build_region_merge_tree(
         if !owned.is_empty() {
             let mut sum_r = 0.0f64;
             let mut sum_c = 0.0f64;
-            let mut sum_z = 0.0f64;
+            let mut min_z = f64::INFINITY;
             let mut lr0 = usize::MAX;
             let mut lc0 = usize::MAX;
             let mut lr1 = 0usize;
@@ -1033,7 +1038,7 @@ fn build_region_merge_tree(
                 let rf = -(dc * vx.1 + dr * vy.1);
                 sum_r += rf;
                 sum_c += cf;
-                sum_z += cell.z;
+                min_z = min_z.min(cell.z);
                 lr0 = lr0.min(cell.r);
                 lc0 = lc0.min(cell.c);
                 lr1 = lr1.max(cell.r + 1);
@@ -1042,12 +1047,14 @@ fn build_region_merge_tree(
             let nf = owned.len() as f64;
             let mean_r = sum_r / nf;
             let mean_c = sum_c / nf;
-            let mean_z = sum_z / nf;
+            let mut mean_above_min = 0.0f64;
             let mut m20 = 0.0f64;
             let mut m02 = 0.0f64;
             let mut m11 = 0.0f64;
-            for &ci in owned {
+            for (k_idx, &ci) in owned.iter().enumerate() {
                 let cell = cells[ci];
+                let z_rel = cell.z - min_z;
+                mean_above_min += (z_rel - mean_above_min) / ((k_idx + 1) as f64);
                 let dr = cell.r as f64 - r0_f;
                 let dc = cell.c as f64 - c0_f;
                 let cf = dc * vx.0 + dr * vy.0 - mean_c;
@@ -1063,7 +1070,8 @@ fn build_region_merge_tree(
                 m20,
                 m02,
                 m11,
-                mean_z,
+                min_z,
+                mean_above_min,
                 r0: lr0,
                 c0: lc0,
                 r1: lr1,
@@ -1144,9 +1152,14 @@ fn build_region_merge_tree(
         let nm = moments[node_idx];
 
         let node_volume = if !emit_curves {
-            // Exact storage volume below `node_saddle` from bottom-up Chan elevation mean
-            // (all subtree cells have z <= node_saddle; clamp to >= 0.0 for floating-point safety).
-            ((node_saddle - nm.mean_z).max(0.0) * nm.n * cell_area).max(0.0)
+            // Exact storage volume below `node_saddle` from overflow-safe min_z-shifted Welford mean:
+            // mean(node_saddle - z) = (node_saddle - min_z) - mean(z - min_z).
+            let mean_depth = if nm.n > 0.0 && nm.min_z.is_finite() {
+                ((node_saddle - nm.min_z) - nm.mean_above_min).max(0.0)
+            } else {
+                0.0
+            };
+            (mean_depth * nm.n * cell_area).max(0.0)
         } else {
             subtree_elevs.clear();
             stages.clear();

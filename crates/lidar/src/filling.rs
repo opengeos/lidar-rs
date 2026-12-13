@@ -209,34 +209,7 @@ pub fn extract_sinks_with_filled_in_memory(
 
     let (mut dem_filled, filled_nd_opt) = match pre_filled {
         Some(f) => {
-            if f.width() != w || f.height() != h {
-                return Err(Error::DimensionMismatch(format!(
-                    "filled DEM shape ({}x{}) does not match input DEM ({w}x{h})",
-                    f.width(),
-                    f.height()
-                )));
-            }
-            for (k, (a, b)) in dem
-                .geotransform
-                .iter()
-                .zip(f.geotransform.iter())
-                .enumerate()
-            {
-                let tol = 1e-9 * a.abs().max(b.abs()).max(1.0);
-                if !a.is_finite() || !b.is_finite() || (a - b).abs() > tol {
-                    return Err(Error::DimensionMismatch(format!(
-                        "filled DEM geotransform[{k}] ({b}) does not match input DEM ({a})"
-                    )));
-                }
-            }
-            if !dem.projection.is_empty()
-                && !f.projection.is_empty()
-                && dem.projection != f.projection
-            {
-                return Err(Error::InvalidArgument(
-                    "filled DEM CRS/projection does not match input DEM".into(),
-                ));
-            }
+            crate::inundation::validate_grid_alignment(dem, f, "filled DEM")?;
             (f.clone(), Some(f.no_data()))
         }
         None => {
