@@ -323,6 +323,8 @@ def burn_streams(
     compress: bool = False,
 ) -> int: ...
 
+def crs_equivalent(a: str, b: str) -> bool: ...
+
 def delineate_depressions_merge_tree(
     sink_arr: NDArray[np.float64],
     dem_arr: NDArray[np.float64] | None = None,

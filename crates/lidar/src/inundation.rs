@@ -3667,7 +3667,11 @@ pub fn run_pipeline_with_control(
     }
     if let Some(ref att) = options.fsm_attenuation {
         let storm_dur_h = if let Some(ref hyeto) = options.hyetograph {
-            hyeto.iter().map(|&(dt, _)| dt).sum()
+            hyeto
+                .iter()
+                .map(|&(dt, _)| dt)
+                .sum::<f64>()
+                .min(options.simulation.rain_duration_h)
         } else {
             options.simulation.rain_duration_h
         };
