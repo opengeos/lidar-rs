@@ -563,6 +563,29 @@ fn has_disallowed_remote_or_vfs_scheme(raw: &str) -> bool {
     false
 }
 
+fn ensure_under_allowed(
+    candidate: &Path,
+    display_path: &Path,
+    allowed_dirs: &[PathBuf],
+) -> Result<(), RpcError> {
+    let resolved = resolve_path_for_allowlist(candidate, 0).map_err(|e| {
+        (
+            INVALID_PARAMS,
+            format!("could not resolve path '{}': {e}", display_path.display()),
+        )
+    })?;
+    if !allowed_dirs.iter().any(|dir| resolved.starts_with(dir)) {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "path '{}' is outside the allowed directories configured via --allow-dir",
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_single_allowlist_path(p: &Path, allowed_dirs: &[PathBuf]) -> Result<(), RpcError> {
     let raw = p.to_string_lossy();
     if has_disallowed_remote_or_vfs_scheme(&raw) {
@@ -574,10 +597,13 @@ fn validate_single_allowlist_path(p: &Path, allowed_dirs: &[PathBuf]) -> Result<
             ),
         ));
     }
-    // `terrio` supports `<archive>.zip!<member>` VFS paths. Validate the underlying archive path
-    // so symlinks cannot bypass `--allow-dir` and reject member traversal segments.
+    // Always resolve `p` itself first so symlinks whose names happen to contain `.zip!`
+    // (either file symlinks or directory symlinks along the path) cannot escape `--allow-dir`.
+    ensure_under_allowed(p, p, allowed_dirs)?;
+    // `terrio` supports `<archive>.zip!<member>` VFS paths. Also validate the underlying archive
+    // path and reject member traversal segments.
     let lower = raw.to_ascii_lowercase();
-    let target_path: PathBuf = if let Some(zip_pos) = lower.find(".zip!") {
+    if let Some(zip_pos) = lower.find(".zip!") {
         let member = &raw[zip_pos + 5..];
         if member.split(['/', '\\']).any(|seg| seg == "..") {
             return Err((
@@ -588,24 +614,8 @@ fn validate_single_allowlist_path(p: &Path, allowed_dirs: &[PathBuf]) -> Result<
                 ),
             ));
         }
-        PathBuf::from(&raw[..zip_pos + 4])
-    } else {
-        p.to_path_buf()
-    };
-    let resolved = resolve_path_for_allowlist(&target_path, 0).map_err(|e| {
-        (
-            INVALID_PARAMS,
-            format!("could not resolve path '{}': {e}", p.display()),
-        )
-    })?;
-    if !allowed_dirs.iter().any(|dir| resolved.starts_with(dir)) {
-        return Err((
-            INVALID_PARAMS,
-            format!(
-                "path '{}' is outside the allowed directories configured via --allow-dir",
-                p.display()
-            ),
-        ));
+        let archive_path = PathBuf::from(&raw[..zip_pos + 4]);
+        ensure_under_allowed(&archive_path, p, allowed_dirs)?;
     }
     Ok(())
 }
@@ -2176,5 +2186,65 @@ mod tests {
         assert_eq!(msgs[0]["params"]["message"], "Loading DEM");
         assert_eq!(msgs[1]["params"]["progress"], 1.0);
         assert_eq!(msgs[1]["params"]["message"], "Done");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowlist_rejects_zip_bang_symlink_paths() {
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let allow_canon = vec![std::fs::canonicalize(allowed.path()).unwrap()];
+
+        let outside_file = outside.path().join("target.tif");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        // File symlink whose name contains `.zip!` pointing outside `--allow-dir`.
+        let file_link = allowed.path().join("escape.zip!out.tif");
+        std::os::unix::fs::symlink(&outside_file, &file_link).unwrap();
+        assert_eq!(
+            validate_single_allowlist_path(&file_link, &allow_canon)
+                .unwrap_err()
+                .0,
+            INVALID_PARAMS
+        );
+
+        // Directory symlink whose name contains `.zip!` pointing outside `--allow-dir`.
+        let dir_link = allowed.path().join("dir.zip!sub");
+        std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+        let through_dir_link = dir_link.join("target.tif");
+        assert_eq!(
+            validate_single_allowlist_path(&through_dir_link, &allow_canon)
+                .unwrap_err()
+                .0,
+            INVALID_PARAMS
+        );
+
+        // Archive symlink pointing outside `--allow-dir`.
+        let outside_zip = outside.path().join("secret.zip");
+        std::fs::write(&outside_zip, b"PK").unwrap();
+        let zip_link = allowed.path().join("link.zip");
+        std::os::unix::fs::symlink(&outside_zip, &zip_link).unwrap();
+        let vfs_via_zip_link = PathBuf::from(format!("{}!inner.tif", zip_link.display()));
+        assert_eq!(
+            validate_single_allowlist_path(&vfs_via_zip_link, &allow_canon)
+                .unwrap_err()
+                .0,
+            INVALID_PARAMS
+        );
+
+        // Legitimate archive inside `--allow-dir` with safe member path still passes.
+        let inside_zip = allowed.path().join("valid.zip");
+        std::fs::write(&inside_zip, b"PK").unwrap();
+        let valid_vfs = PathBuf::from(format!("{}!sub/dem.tif", inside_zip.display()));
+        assert!(validate_single_allowlist_path(&valid_vfs, &allow_canon).is_ok());
+
+        // Member traversal still fails.
+        let traversal_vfs = PathBuf::from(format!("{}!../secret.tif", inside_zip.display()));
+        assert_eq!(
+            validate_single_allowlist_path(&traversal_vfs, &allow_canon)
+                .unwrap_err()
+                .0,
+            INVALID_PARAMS
+        );
     }
 }
