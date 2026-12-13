@@ -12,6 +12,8 @@ let activeSim = null;
 let activeSimRunId = 0;
 let activeMounts = null;
 let activeMountsRunId = 0;
+let activeDerivatives = null;
+let activeDerivativesRunId = 0;
 const inFlightIds = new Set();
 const cancelledIds = new Set();
 
@@ -51,6 +53,8 @@ function releaseOutputs() {
     activeMounts = null;
   }
   activeMountsRunId = 0;
+  activeDerivatives = null;
+  activeDerivativesRunId = 0;
 }
 
 function collectTransferable(list, seen, typedArray) {
@@ -118,14 +122,18 @@ async function handleRun(msg) {
       runoffCoeff,
       scsType2Mm,
       routingMode,
+      delineationMethod,
+      nashTravelTimeH,
+      nashReservoirs,
     } = params;
 
     const routingLabel = routingMode === "fsm" ? "Fill-Spill-Merge" : "level-set";
+    const methodLabel = delineationMethod === "merge_tree" ? "Merge-Tree" : "Level-Set";
     postProgress(
       id,
       "simulate",
       0.28,
-      `Running DEM filtering, depression delineation, and ${routingLabel} simulation on ${filename}${dimsLabel}...`,
+      `Running ${methodLabel} delineation and ${routingLabel} simulation on ${filename}${dimsLabel}...`,
     );
 
     const sim =
@@ -144,6 +152,7 @@ async function handleRun(msg) {
             runoffCoeff,
             scsType2Mm,
             routingMode,
+            delineationMethod,
           )
         : mod.simulateInundation(
             inputBytes,
@@ -211,6 +220,32 @@ async function handleRun(msg) {
           typeof sim.fsmMassBalanceJson === "function" ? sim.fsmMassBalanceJson() : "null",
         fsmBasinsJson: typeof sim.fsmBasinsJson === "function" ? sim.fsmBasinsJson() : "[]",
         hasFsmBasinsCsv: typeof sim.fsmBasinsCsv === "function",
+        fsmHydrographJson:
+          typeof sim.fsmHydrographJson === "function" ? sim.fsmHydrographJson() : "[]",
+        hasFsmHydrographCsv: typeof sim.fsmHydrographCsv === "function",
+        fsmHydrographAttJson: (() => {
+          if (
+            routingMode !== "fsm" ||
+            !(nashTravelTimeH > 0) ||
+            typeof sim.fsmHydrographJson !== "function" ||
+            typeof mod.attenuateFsmHydrograph !== "function"
+          ) {
+            return "[]";
+          }
+          try {
+            const rawJson = sim.fsmHydrographJson();
+            const dt = Math.max(0.05, Math.min(step, nashTravelTimeH / 4.0));
+            return mod.attenuateFsmHydrograph(
+              rawJson,
+              nashTravelTimeH,
+              dt,
+              Math.max(1, Math.round(nashReservoirs || 2)),
+            );
+          } catch (_) {
+            return "[]";
+          }
+        })(),
+        delineationMethod: delineationMethod || "level_set",
       };
     } catch (err) {
       sim.free();
@@ -232,6 +267,95 @@ async function handleRun(msg) {
         version: mod.version(),
         elapsedMs,
         result,
+      },
+      transfer,
+    );
+  } else if (mode === "derivatives") {
+    const { handThreshold = 500, mfdExponent = 1.1 } = params;
+    const info = JSON.parse(mod.rasterInfo(inputBytes, filename));
+    const width = info.width;
+    const height = info.height;
+    const projection = info.projection || "";
+
+    postProgress(id, "hillshade", 0.16, `Computing shaded relief for ${filename}${dimsLabel}...`);
+    const hill = mod.hillshadeRgba(inputBytes, filename, 315.0, 45.0, 1.5);
+    if (cancelledIds.has(id)) {
+      cancelledIds.delete(id);
+      self.postMessage({ type: "cancelled", id });
+      return;
+    }
+
+    postProgress(id, "twi", 0.34, `Computing Topographic Wetness Index (TWI) on ${filename}${dimsLabel}...`);
+    const twiTif = mod.computeTwi(inputBytes, filename);
+    const twiInfo = JSON.parse(mod.rasterInfo(twiTif, "twi.tif"));
+    const twiRgba = mod.rasterColorRgba(twiTif, "twi.tif", "blues", false);
+    if (cancelledIds.has(id)) {
+      cancelledIds.delete(id);
+      self.postMessage({ type: "cancelled", id });
+      return;
+    }
+
+    postProgress(id, "hand", 0.54, `Computing Height Above Nearest Drainage (HAND) on ${filename}${dimsLabel}...`);
+    const handTif = mod.computeHand(inputBytes, filename, handThreshold);
+    const handInfo = JSON.parse(mod.rasterInfo(handTif, "hand.tif"));
+    const handRgba = mod.rasterColorRgba(handTif, "hand.tif", "viridis_r", false);
+    if (cancelledIds.has(id)) {
+      cancelledIds.delete(id);
+      self.postMessage({ type: "cancelled", id });
+      return;
+    }
+
+    postProgress(id, "dinf", 0.72, `Computing D-infinity flow accumulation on ${filename}${dimsLabel}...`);
+    const dinfTif = mod.dinfFlowAccumulation(inputBytes, filename);
+    const dinfInfo = JSON.parse(mod.rasterInfo(dinfTif, "dinf_acc.tif"));
+    const dinfRgba = mod.rasterColorRgba(dinfTif, "dinf_acc.tif", "viridis", true);
+    if (cancelledIds.has(id)) {
+      cancelledIds.delete(id);
+      self.postMessage({ type: "cancelled", id });
+      return;
+    }
+
+    postProgress(id, "mfd", 0.88, `Computing MFD flow accumulation on ${filename}${dimsLabel}...`);
+    const mfdTif = mod.mfdFlowAccumulation(inputBytes, filename, mfdExponent);
+    const mfdInfo = JSON.parse(mod.rasterInfo(mfdTif, "mfd_acc.tif"));
+    const mfdRgba = mod.rasterColorRgba(mfdTif, "mfd_acc.tif", "blues", true);
+
+    releaseOutputs();
+    activeDerivatives = { twiTif, handTif, dinfTif, mfdTif };
+    activeDerivativesRunId = runId;
+
+    collectTransferable(transfer, seen, hill);
+    collectTransferable(transfer, seen, twiRgba);
+    collectTransferable(transfer, seen, handRgba);
+    collectTransferable(transfer, seen, dinfRgba);
+    collectTransferable(transfer, seen, mfdRgba);
+
+    const elapsedMs = performance.now() - t0;
+    postProgress(id, "done", 1.0, "Terrain derivatives complete.");
+    self.postMessage(
+      {
+        type: "runResult",
+        id,
+        runId,
+        mode: "derivatives",
+        version: mod.version(),
+        elapsedMs,
+        result: {
+          width,
+          height,
+          projection,
+          hill,
+          twiRgba,
+          handRgba,
+          dinfRgba,
+          mfdRgba,
+          stats: {
+            twi: { min: twiInfo.min, max: twiInfo.max },
+            hand: { min: handInfo.min, max: handInfo.max },
+            dinf: { min: dinfInfo.min, max: dinfInfo.max },
+            mfd: { min: mfdInfo.min, max: mfdInfo.max },
+          },
+        },
       },
       transfer,
     );
@@ -413,7 +537,12 @@ function handleExportAsset(msg) {
   }
   let data;
 
-  if (asset === "mountsGeojson" || asset === "mountLevelTif" || asset === "mountIdTif") {
+  if (asset === "twiTif" || asset === "handTif" || asset === "dinfTif" || asset === "mfdTif") {
+    if (!activeDerivatives || activeDerivativesRunId !== runId) {
+      throw new Error("No active terrain derivative outputs in worker; click Run simulation first.");
+    }
+    data = activeDerivatives[asset].slice();
+  } else if (asset === "mountsGeojson" || asset === "mountLevelTif" || asset === "mountIdTif") {
     if (!activeMounts || activeMountsRunId !== runId) {
       throw new Error("No active mount delineation in worker; click Run simulation first.");
     }
@@ -463,6 +592,9 @@ function handleExportAsset(msg) {
         break;
       case "fsmBasinsCsv":
         data = activeSim.fsmBasinsCsv();
+        break;
+      case "fsmHydrographCsv":
+        data = activeSim.fsmHydrographCsv();
         break;
       case "levelTif":
         postProgress(id, "export", 0.35, "Encoding depression level GeoTIFF...");
@@ -531,6 +663,19 @@ self.addEventListener("message", async (event) => {
       await handleEncodeGifFrames(msg);
     } else if (type === "exportAsset") {
       handleExportAsset(msg);
+    } else if (type === "attenuateHydrograph") {
+      const mod = await ensureWasm(msg.wasmUrl, id || 0);
+      const { hydrographJson, meanTravelTimeH, dtH, numReservoirs } = msg;
+      const attenuatedJson =
+        meanTravelTimeH > 0 && typeof mod.attenuateFsmHydrograph === "function"
+          ? mod.attenuateFsmHydrograph(
+              hydrographJson,
+              meanTravelTimeH,
+              dtH,
+              Math.max(1, Math.round(numReservoirs || 2)),
+            )
+          : "[]";
+      self.postMessage({ type: "attenuateHydrographResult", id, attenuatedJson });
     } else {
       throw new Error(`Unknown worker message type: ${type}`);
     }

@@ -30,6 +30,14 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
       <select id="lp-mode">
         <option value="inundation">Nested Depressions + Inundation Simulation</option>
         <option value="mounts">Nested Mounts / Canopies (DSM)</option>
+        <option value="derivatives">Terrain Derivatives (TWI, HAND, D-inf &amp; MFD)</option>
+      </select>
+    </div>
+    <div class="lp-field lp-inundation-only">
+      <label for="lp-delineation">Delineation method</label>
+      <select id="lp-delineation">
+        <option value="level_set">Level-Set (Wu et al. 2019)</option>
+        <option value="merge_tree">Merge-Tree (Exact Union-Find)</option>
       </select>
     </div>
     <div class="lp-field lp-inundation-only">
@@ -39,6 +47,22 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
         <option value="fsm">Fill-Spill-Merge (Cascade)</option>
       </select>
     </div>
+    <div class="lp-field lp-fsm-only" hidden>
+      <label for="lp-nash-tt">Nash travel time (h, 0=off)</label>
+      <input type="number" id="lp-nash-tt" value="2.0" min="0" max="72" step="0.5">
+    </div>
+    <div class="lp-field lp-fsm-only" hidden>
+      <label for="lp-nash-n">Nash reservoirs (n)</label>
+      <input type="number" id="lp-nash-n" value="2" min="1" max="10" step="1">
+    </div>
+    <div class="lp-field lp-derivatives-only" hidden>
+      <label for="lp-hand-thresh">HAND stream threshold (cells)</label>
+      <input type="number" id="lp-hand-thresh" value="500" min="5" max="100000" step="50">
+    </div>
+    <div class="lp-field lp-derivatives-only" hidden>
+      <label for="lp-mfd-exp">MFD exponent</label>
+      <input type="number" id="lp-mfd-exp" value="1.1" min="0.1" max="10" step="0.1">
+    </div>
     <div class="lp-field lp-inundation-only">
       <label for="lp-kernel">Median filter (px)</label>
       <input type="number" id="lp-kernel" value="3" min="1" max="15" step="2">
@@ -47,15 +71,15 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
       <label for="lp-breach">Selective breach (m, 0=off)</label>
       <input type="number" id="lp-breach" value="0" min="0" max="10" step="0.1">
     </div>
-    <div class="lp-field">
+    <div class="lp-field lp-delineation-only">
       <label for="lp-min-size">Min size (cells)</label>
       <input type="number" id="lp-min-size" value="1000" min="10" max="100000" step="100">
     </div>
-    <div class="lp-field">
+    <div class="lp-field lp-delineation-only">
       <label for="lp-min-depth">Min depth / height (m)</label>
       <input type="number" id="lp-min-depth" value="0.3" min="0.05" max="100" step="0.1">
     </div>
-    <div class="lp-field">
+    <div class="lp-field lp-delineation-only">
       <label for="lp-interval">Slicing interval (m)</label>
       <input type="number" id="lp-interval" value="0.3" min="0.05" max="50" step="0.1">
     </div>
@@ -134,6 +158,12 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
             <canvas id="lp-chart" width="420" height="200"></canvas>
           </div>
 
+          <div id="lp-hydrograph-wrap" hidden>
+            <h4>FSM Outlet Hydrograph &amp; Nash Attenuation</h4>
+            <p class="lp-hint" id="lp-hydrograph-note">Watershed boundary outflow discharge (raw vs Nash linear-reservoir cascade attenuation).</p>
+            <canvas id="lp-hydrograph-chart" width="420" height="175"></canvas>
+          </div>
+
           <div class="lp-inspector" id="lp-inspector">
             <div class="lp-inspector-head">
               <h4 id="lp-inspector-title">Depression Inspector</h4>
@@ -182,7 +212,7 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
       </figure>
       <figure id="lp-fig-depth">
         <canvas id="lp-c-depth"></canvas>
-        <figcaption>Depression Depth (over hillshade)</figcaption>
+        <figcaption id="lp-cap-depth">Depression Depth (over hillshade)</figcaption>
       </figure>
       <figure>
         <canvas id="lp-c-level"></canvas>
@@ -190,7 +220,11 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
       </figure>
       <figure id="lp-fig-fill">
         <canvas id="lp-c-fill"></canvas>
-        <figcaption>Time to Inundation (earliest = brightest)</figcaption>
+        <figcaption id="lp-cap-fill">Time to Inundation (earliest = brightest)</figcaption>
+      </figure>
+      <figure id="lp-fig-mfd" hidden>
+        <canvas id="lp-c-mfd"></canvas>
+        <figcaption id="lp-cap-mfd">MFD Flow Accumulation (log, over hillshade)</figcaption>
       </figure>
     </div>
 
@@ -203,26 +237,28 @@ Run **`lidar-rs`** directly in your browser via WebAssembly: DEM smoothing, sele
       <img id="lp-gif" alt="Simulated surface inundation animated GIF">
     </div>
 
-    <h3>Delineated Features <span class="lp-hint" id="lp-table-note"></span></h3>
-    <div class="lp-table-wrap">
-      <table id="lp-table">
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Level</th>
-            <th>Parent</th>
-            <th>Region</th>
-            <th>Cells</th>
-            <th>Area</th>
-            <th>Volume</th>
-            <th id="lp-th-depth">Max Depth</th>
-            <th>Circularity</th>
-            <th>HI</th>
-            <th>Rim Slope</th>
-          </tr>
-        </thead>
-        <tbody id="lp-tbody"></tbody>
-      </table>
+    <div id="lp-table-section">
+      <h3>Delineated Features <span class="lp-hint" id="lp-table-note"></span></h3>
+      <div class="lp-table-wrap">
+        <table id="lp-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Level</th>
+              <th>Parent</th>
+              <th>Region</th>
+              <th>Cells</th>
+              <th>Area</th>
+              <th>Volume</th>
+              <th id="lp-th-depth">Max Depth</th>
+              <th>Circularity</th>
+              <th>HI</th>
+              <th>Rim Slope</th>
+            </tr>
+          </thead>
+          <tbody id="lp-tbody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>

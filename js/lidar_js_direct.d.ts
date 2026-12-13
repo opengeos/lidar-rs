@@ -559,6 +559,14 @@ export function hillshadeRgba(
   z_factor: number,
 ): Uint8Array;
 
+/** Colorizes a single-band GeoTIFF buffer into an RGBA preview (`width * height * 4` bytes) using a 2nd-98th percentile stretch. */
+export function rasterColorRgba(
+  bytes: Uint8Array,
+  filename: string,
+  colormap: "viridis" | "viridis_r" | "blues" | "blues_r" | string,
+  log_scale: boolean,
+): Uint8Array;
+
 /** Converts a raster byte buffer into a Cloud Optimized GeoTIFF (COG) byte buffer. */
 export function imageToCog(bytes: Uint8Array, filename: string, compression: string): Uint8Array;
 
