@@ -2133,16 +2133,6 @@ fn dispatch(
             compress,
             json,
         } => {
-            if let Some(ref p) = direction {
-                ensure_no_cli_path_collision(&input, p)?;
-            }
-            if let Some(ref p) = accumulation {
-                ensure_no_cli_path_collision(&input, p)?;
-            }
-            if let (Some(dir_p), Some(acc_p)) = (&direction, &accumulation) {
-                ensure_no_cli_path_collision(dir_p, acc_p)?;
-            }
-            let dem = load_raster::<f64>(&input, None)?;
             if let Some(ref dir_path) = direction {
                 ensure_parent_dir(dir_path)?;
                 ensure_no_cli_path_collision(&input, dir_path)?;
@@ -2154,6 +2144,7 @@ fn dispatch(
             if let (Some(dir_p), Some(acc_p)) = (&direction, &accumulation) {
                 ensure_no_cli_path_collision(dir_p, acc_p)?;
             }
+            let dem = load_raster::<f64>(&input, None)?;
             if let Some(ref dir_path) = direction {
                 let dir = dinf_flow_direction(&dem)?;
                 save_raster(&dir, dir_path, Some("dinf_flow_direction"), compress)?;
@@ -2346,6 +2337,12 @@ fn dispatch(
                 dem_is_refined,
                 max_rating_curve_points,
             };
+            for cand in [&id_path, &lvl_path, &csv_path, &nodes_path, &curves_path] {
+                ensure_no_cli_path_collision(&input, cand)?;
+                if let Some(ref d) = dem {
+                    ensure_no_cli_path_collision(d, cand)?;
+                }
+            }
             let control = make_progress_control(verbosity);
             let res = match &dem {
                 Some(dem_path) => {

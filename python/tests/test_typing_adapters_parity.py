@@ -1086,7 +1086,6 @@ def test_audit_v06_python_forcing_nodata_types_and_sequence(
         rain_duration_h=5.0,
         time_step_h=1.0,
         runoff_coeff_arr=fake_rc,
-        crs="EPSG:32615",
     )
     assert captured["rc"][0, 0] == pytest.approx(-9999.0), (
         "forcing array must be forwarded unmutated to Rust"

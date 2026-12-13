@@ -5,6 +5,7 @@
 //! and Node.js. Core hydrology and delineation algorithms live in `crates/lidar`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use richdem::{Array2D, DemNum, Topology, array2d_to_dataset, dataset_to_dynamic};
 use serde::Serialize;
@@ -19,22 +20,24 @@ use wasm_bindgen::prelude::*;
 
 use lidar::{
     ANIMATION_BANNER_HEIGHT, AnimateInundationOptions, BreachMode, BreachOptions,
-    DelineationMethod, FeaturePreservingOptions, FsmHydrographPoint, HillshadeOptions,
-    InMemoryFullPipelineOptions, InundationForcing, MergeTreeOptions, NestedDepression,
-    RoutingMode, SimulateInundationOptions, SinkDepression, SpillAttenuationOptions, SpillFlowPath,
+    CancellationToken, DelineationMethod, ExecutionControl, FeaturePreservingOptions,
+    FsmHydrographPoint, HillshadeOptions, InMemoryFullPipelineOptions, InundationForcing,
+    MergeTreeOptions, NestedDepression, ProgressCallback, ProgressEvent, RoutingMode,
+    SimulateInundationOptions, SinkDepression, SpillAttenuationOptions, SpillFlowPath,
     animate_inundation_to_bytes_with_spill_paths, attenuate_fsm_hydrograph_with_options,
     bilateral_filter as core_bilateral_filter, breach_depressions as core_breach_depressions,
     compute_hand_from_threshold, compute_hillshade_rgb, compute_twi as core_compute_twi,
     connectivity_graph_to_graphml_string, delineate_catchments_in_memory,
-    delineate_depressions_in_memory, delineate_depressions_merge_tree_in_memory,
-    delineate_mounts_in_memory, dinf_flow_accumulation as core_dinf_flow_accumulation,
+    delineate_depressions_in_memory_with_control,
+    delineate_depressions_merge_tree_in_memory_with_control, delineate_mounts_in_memory,
+    dinf_flow_accumulation as core_dinf_flow_accumulation,
     dinf_flow_direction as core_dinf_flow_direction, extract_sink_labels_from_raster,
     extract_sinks_in_memory, feature_preserving_smoothing as core_feature_preserving_smoothing,
     flip_dem as core_flip_dem, fsm_basins_to_csv_string, fsm_hydrograph_to_csv_string,
     gaussian_filter as core_gaussian_filter, mean_filter as core_mean_filter,
     median_filter as core_median_filter, mfd_flow_accumulation as core_mfd_flow_accumulation,
-    rating_curves_to_csv_string, render_inundation_frame_png_bytes, run_full_pipeline_in_memory,
-    scs_type2_hyetograph,
+    rating_curves_to_csv_string, render_inundation_frame_png_bytes,
+    run_full_pipeline_in_memory_with_control, scs_type2_hyetograph,
 };
 
 /// Upper bound on total pixels (`frames * width * height`) encoded in a single synchronous
@@ -48,6 +51,56 @@ pub fn init_panic_hook() {
 
 fn to_js_err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+/// Bridges a JS progress callback `(stage, fraction, message) => boolean | void` into
+/// `lidar::ExecutionControl`. Returning `false` or throwing from the callback cancels the
+/// in-flight workflow cooperatively at the next cancellation checkpoint.
+struct JsProgressCallback {
+    func: js_sys::Function,
+    cancel: CancellationToken,
+}
+
+// SAFETY: `lidar-js` builds `lidar` with `default-features = false` (no Rayon/parallel threads),
+// so all callbacks execute synchronously on the single JS/WASM thread that created them.
+unsafe impl Send for JsProgressCallback {}
+unsafe impl Sync for JsProgressCallback {}
+
+impl ProgressCallback for JsProgressCallback {
+    fn on_progress(&self, event: &ProgressEvent) {
+        let stage = JsValue::from_str(&event.stage);
+        let frac = JsValue::from_f64(event.fraction);
+        let msg = match event.message.as_deref() {
+            Some(m) => JsValue::from_str(m),
+            None => JsValue::NULL,
+        };
+        match self.func.call3(&JsValue::NULL, &stage, &frac, &msg) {
+            Ok(ret) => {
+                if ret.as_bool() == Some(false) {
+                    self.cancel.cancel();
+                }
+            }
+            Err(_) => {
+                self.cancel.cancel();
+            }
+        }
+    }
+}
+
+fn make_js_execution_control(on_progress: Option<js_sys::Function>) -> ExecutionControl {
+    match on_progress {
+        Some(func) => {
+            let cancel = CancellationToken::new();
+            let cb = Arc::new(JsProgressCallback {
+                func,
+                cancel: cancel.clone(),
+            });
+            ExecutionControl::new()
+                .with_progress(cb)
+                .with_cancel(cancel)
+        }
+        None => ExecutionControl::default(),
+    }
 }
 
 fn read_array2d_f64(bytes: &[u8], filename: &str) -> Result<Array2D<f64>, JsValue> {
@@ -1091,6 +1144,7 @@ pub fn delineate_depressions_merge_tree(
     min_size: usize,
     min_depth: f64,
     max_rating_curve_points: Option<usize>,
+    on_progress: Option<js_sys::Function>,
 ) -> Result<MergeTreeOutput, JsValue> {
     let sink = read_array2d_f64(sink_bytes, filename)?;
     let opts = MergeTreeOptions {
@@ -1100,7 +1154,9 @@ pub fn delineate_depressions_merge_tree(
         dem_is_refined: false,
         max_rating_curve_points,
     };
-    let mt = delineate_depressions_merge_tree_in_memory(&sink, &opts).map_err(to_js_err)?;
+    let control = make_js_execution_control(on_progress);
+    let mt = delineate_depressions_merge_tree_in_memory_with_control(&sink, &opts, &control)
+        .map_err(to_js_err)?;
     let depressions_json = serde_json::to_string(&mt.depressions.depressions).map_err(to_js_err)?;
     let nodes_json = serde_json::to_string(&mt.nodes).map_err(to_js_err)?;
     let rating_curves_json = serde_json::to_string(&mt.rating_curves).map_err(to_js_err)?;
@@ -1141,10 +1197,14 @@ pub fn delineate_depressions(
     min_size: usize,
     min_depth: f64,
     interval: f64,
+    on_progress: Option<js_sys::Function>,
 ) -> Result<DepressionsOutput, JsValue> {
     let sink = read_array2d_f64(sink_bytes, filename)?;
-    let mem =
-        delineate_depressions_in_memory(&sink, min_size, min_depth, interval).map_err(to_js_err)?;
+    let control = make_js_execution_control(on_progress);
+    let mem = delineate_depressions_in_memory_with_control(
+        &sink, min_size, min_depth, interval, &control,
+    )
+    .map_err(to_js_err)?;
     marshal_depressions(mem, "depression_id.tif", "depression_level.tif")
 }
 
@@ -1670,13 +1730,15 @@ pub fn simulate_inundation(
         None,
         None,
         None,
+        None,
     )
 }
 
 /// Runs the full in-memory hydrology & inundation pipeline with optional selective breaching
 /// (`breach_max_depth`), effective runoff coefficient (`runoff_coeff` in `(0, 1]`), optional
 /// SCS Type II design storm depth (`scs_type2_mm`), optional routing mode (`"static"` or `"fsm"`),
-/// and optional delineation method (`"level_set"` default or `"merge_tree"`).
+/// optional delineation method (`"level_set"` default or `"merge_tree"`), and optional JS
+/// `on_progress(stage, fraction, message)` callback (returning `false` cancels execution).
 #[wasm_bindgen(js_name = simulateInundationAdvanced)]
 #[allow(clippy::too_many_arguments)]
 pub fn simulate_inundation_advanced(
@@ -1694,6 +1756,7 @@ pub fn simulate_inundation_advanced(
     scs_type2_mm: Option<f64>,
     routing: Option<String>,
     delineation_method: Option<String>,
+    on_progress: Option<js_sys::Function>,
 ) -> Result<InundationOutput, JsValue> {
     if !runoff_coeff.is_finite() || runoff_coeff <= 0.0 || runoff_coeff > 1.0 {
         return Err(to_js_err(format!(
@@ -1794,7 +1857,9 @@ pub fn simulate_inundation_advanced(
         stream_vector: None,
         ..Default::default()
     };
-    let pipe = run_full_pipeline_in_memory(&raw_dem, &opts).map_err(to_js_err)?;
+    let control = make_js_execution_control(on_progress);
+    let pipe =
+        run_full_pipeline_in_memory_with_control(&raw_dem, &opts, &control).map_err(to_js_err)?;
 
     let rating_curves_json = serde_json::to_string(&pipe.rating_curves).map_err(to_js_err)?;
     let rating_curves_csv = rating_curves_to_csv_string(&pipe.rating_curves);
