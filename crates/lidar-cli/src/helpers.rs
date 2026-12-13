@@ -134,7 +134,7 @@ pub(crate) fn make_cli_control(
         let token = CancellationToken::new();
         let bg_token = token.clone();
         let (tx, rx) = mpsc::channel::<()>();
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("lidar-cli-timeout".into())
             .spawn(move || {
                 if matches!(
@@ -143,7 +143,7 @@ pub(crate) fn make_cli_control(
                 ) {
                     bg_token.cancel();
                 }
-            });
+            })?;
         stop_tx = Some(tx);
         control = control.with_cancel(token);
     }

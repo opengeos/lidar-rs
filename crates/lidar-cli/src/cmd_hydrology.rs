@@ -617,6 +617,36 @@ pub(crate) fn run(
                         )));
                     }
                 }
+                if kernel == 0 || kernel.is_multiple_of(2) {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--kernel must be an odd positive integer, got {kernel}"
+                    )));
+                }
+                if min_size == 0 {
+                    return Err(lidar::Error::InvalidArgument(
+                        "--min-size must be >= 1".into(),
+                    ));
+                }
+                if !min_depth.is_finite() || min_depth < 0.0 {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--min-depth must be finite and >= 0, got {min_depth}"
+                    )));
+                }
+                if !interval.is_finite() || interval <= 0.0 {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--interval must be finite and > 0, got {interval}"
+                    )));
+                }
+                if !duration.is_finite() || duration <= 0.0 {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--duration must be finite and > 0, got {duration}"
+                    )));
+                }
+                if !time_step.is_finite() || time_step <= 0.0 {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--time-step must be finite and > 0, got {time_step}"
+                    )));
+                }
                 let delin_str = match delineation_method {
                     CliDelineationMethod::LevelSet => "level-set",
                     CliDelineationMethod::MergeTree => "merge-tree",
