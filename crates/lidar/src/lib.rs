@@ -80,6 +80,7 @@ pub use conditioning::{
     EmbankmentArtifactCandidate, SynthesizeCulvertsOptions, breach_depressions,
     breach_depressions_file, breach_depressions_file_with_no_data, burn_culverts,
     burn_culverts_file, classify_embankment_artifacts, synthesize_culverts,
+    write_embankment_artifacts_csv,
 };
 pub use derivatives::{
     BurnStreamsOptions, burn_streams, burn_streams_file, compute_hand, compute_hand_from_threshold,
@@ -143,7 +144,7 @@ pub use inundation::{
     SimulateInundationResult, SpillFlowPath, alternating_block_hyetograph, chicago_hyetograph,
     compute_inundation_step_summaries, cumulative_runoff_mm, delineate_spill_flow_paths_in_memory,
     format_inundation_curve_csv, green_ampt_hyetograph_losses, green_ampt_infiltration_rate_cm_h,
-    load_hyetograph_csv, parse_hyetograph_csv, run_full_pipeline_in_memory,
+    hyetograph_totals, load_hyetograph_csv, parse_hyetograph_csv, run_full_pipeline_in_memory,
     run_full_pipeline_in_memory_with_control, run_pipeline, run_pipeline_with_control,
     scale_forcing_by_rainfall_grid, scs_cn_incremental_hyetograph, scs_curve_number_runoff,
     scs_curve_number_runoff_scalar, scs_curve_number_runoff_with_ia, scs_hyetograph,

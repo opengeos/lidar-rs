@@ -4302,6 +4302,9 @@ pub struct SimulateInundationAdvancedOptions {
     pub dem_path: Option<PathBuf>,
     /// Optional SCS Type II design storm total precipitation in millimeters.
     pub scs_type2_mm: Option<f64>,
+    /// Optional custom time-varying rainfall hyetograph `Vec<(dt_h, intensity_cm_h)>`.
+    /// Mutually exclusive with `scs_type2_mm`.
+    pub hyetograph: Option<Vec<(f64, f64)>>,
     /// Optional effective runoff coefficient (`0.0..=1.0`, scalar or aligned GeoTIFF).
     pub runoff_coeff: Option<ForcingInput>,
     /// Optional vertical infiltration loss rate (`cm/h`, `>= 0.0`, scalar or aligned GeoTIFF).
@@ -4513,6 +4516,34 @@ pub fn simulate_inundation(
     )
 }
 
+/// Compute the total storm duration (hours) and total precipitation (mm) of a hyetograph
+/// `[(dt_h, intensity_cm_h)]`, optionally clipped to `max_duration_h`.
+pub fn hyetograph_totals(steps: &[(f64, f64)], max_duration_h: Option<f64>) -> (f64, f64) {
+    let mut elapsed_h = 0.0;
+    let mut precip_mm = 0.0;
+    let cap = max_duration_h.filter(|v| v.is_finite() && *v >= 0.0);
+    for &(dt, intensity) in steps {
+        if !dt.is_finite() || dt <= 0.0 {
+            continue;
+        }
+        let eff_dt = match cap {
+            Some(limit) => {
+                let rem = (limit - elapsed_h).max(0.0);
+                if rem <= 0.0 {
+                    break;
+                }
+                dt.min(rem)
+            }
+            None => dt,
+        };
+        elapsed_h += eff_dt;
+        if intensity.is_finite() && intensity > 0.0 {
+            precip_mm += eff_dt * intensity * 10.0;
+        }
+    }
+    (elapsed_h, precip_mm)
+}
+
 /// Simulates surface inundation dynamics with optional dynamic Fill-Spill-Merge routing,
 /// SCS Type II design storm hyetograph, and spatially variable or uniform scalar forcing
 /// (runoff coefficient, infiltration, antecedent water depth).
@@ -4540,12 +4571,45 @@ pub fn simulate_inundation_advanced(
         }
         _ => {}
     }
+    if options.scs_type2_mm.is_some() && options.hyetograph.is_some() {
+        return Err(Error::InvalidArgument(
+            "cannot specify both scs_type2_mm and custom hyetograph".into(),
+        ));
+    }
     let sim_opts = &options.simulation;
-    let n_steps = validate_options_with_hyetograph(sim_opts, options.scs_type2_mm.is_some())?;
-    let hyetograph = options
-        .scs_type2_mm
-        .map(|mm| scs_type2_hyetograph(mm, sim_opts.rain_duration_h, sim_opts.time_step_h))
-        .transpose()?;
+    let has_hyeto = options.scs_type2_mm.is_some() || options.hyetograph.is_some();
+    let n_steps = validate_options_with_hyetograph(sim_opts, has_hyeto)?;
+    let hyetograph = if let Some(ref custom) = options.hyetograph {
+        if custom.is_empty() {
+            return Err(Error::InvalidArgument(
+                "custom hyetograph must not be empty".into(),
+            ));
+        }
+        if custom.len() > MAX_SIMULATION_STEPS {
+            return Err(Error::InvalidArgument(format!(
+                "custom hyetograph length ({}) exceeds MAX_SIMULATION_STEPS ({MAX_SIMULATION_STEPS})",
+                custom.len()
+            )));
+        }
+        for (i, &(dt, intensity)) in custom.iter().enumerate() {
+            if !dt.is_finite() || dt <= 0.0 {
+                return Err(Error::InvalidArgument(format!(
+                    "custom hyetograph step {i} has invalid dt_h={dt} (must be finite and > 0)"
+                )));
+            }
+            if !intensity.is_finite() || intensity < 0.0 {
+                return Err(Error::InvalidArgument(format!(
+                    "custom hyetograph step {i} has invalid intensity_cm_h={intensity} (must be finite and >= 0)"
+                )));
+            }
+        }
+        Some(custom.clone())
+    } else {
+        options
+            .scs_type2_mm
+            .map(|mm| scs_type2_hyetograph(mm, sim_opts.rain_duration_h, sim_opts.time_step_h))
+            .transpose()?
+    };
 
     let in_sink = in_sink.as_ref();
     let in_catchment = in_catchment.as_ref();
