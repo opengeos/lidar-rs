@@ -1086,6 +1086,7 @@ def test_audit_v06_python_forcing_nodata_types_and_sequence(
         rain_duration_h=5.0,
         time_step_h=1.0,
         runoff_coeff_arr=fake_rc,
+        crs="EPSG:32615",
     )
     assert captured["rc"][0, 0] == pytest.approx(-9999.0), (
         "forcing array must be forwarded unmutated to Rust"
@@ -1531,3 +1532,91 @@ def test_v06_python_api_parity_filters_derivatives_merge_tree_fsm_and_pointcloud
 
     with pytest.raises(ValueError, match="https://"):
         lidar_rs.stream_remote_pointcloud_aoi("http://127.0.0.1/test.copc.laz")
+
+
+def test_v07_python_correctness_and_parity_regressions(tmp_path: Path) -> None:
+    """Regression coverage for v0.7 Python binding correctness fixes."""
+    # 1. delineate_depressions_merge_tree honors dem_arr's own NoData independently of sink_arr.
+    sink = np.zeros((7, 7), dtype=np.float64)
+    sink[2:5, 2:5] = 8.0
+    dem = np.full((7, 7), 10.0, dtype=np.float64)
+    dem[2:5, 2:5] = 8.0
+    dem[0, 0] = -9999.0
+    mt = lidar_rs.delineate_depressions_merge_tree(
+        sink,
+        dem_arr=dem,
+        min_size=1,
+        min_depth=0.5,
+        no_data=0.0,
+        dem_no_data=-9999.0,
+    )
+    assert len(mt["depressions"]) == 1
+    assert mt["depressions"][0]["min_elev"] == pytest.approx(8.0)
+
+    # 2. simulate_inundation_array validates auxiliary forcing grid alignment.
+    dem_ds = _FakeRasterioDataset(
+        dem,
+        transform=_FakeAffine(1.0, 0.0, 500_000.0, 0.0, -1.0, 4_500_007.0),
+        crs=_FakeCRS("EPSG:32615"),
+        nodata=-9999.0,
+    )
+    bad_rc = _FakeRasterioDataset(
+        np.full((7, 7), 0.8, dtype=np.float64),
+        transform=_FakeAffine(1.0, 0.0, 500_100.0, 0.0, -1.0, 4_500_007.0),
+        crs=_FakeCRS("EPSG:32615"),
+    )
+    with pytest.raises(ValueError, match="runoff_coeff_arr"):
+        lidar_rs.simulate_inundation_array(
+            dem_ds,
+            kernel_size=1,
+            min_size=1,
+            min_depth=0.5,
+            interval=0.5,
+            runoff_coeff_arr=bad_rc,
+        )
+
+    # 3. delineate_depressions_tiled returns all 4 spatial output paths when requested.
+    tiled_out = tmp_path / "tiled_paths"
+    td = lidar_rs.delineate_depressions_tiled(
+        TEST_DATA / "dem.tif",
+        tiled_out,
+        tile_size=256,
+        overlap=32,
+        min_size=1000,
+        write_rasters=True,
+        write_gpkg=True,
+    )
+    assert td["depression_id_tif"] is not None and Path(td["depression_id_tif"]).exists()
+    assert td["depression_level_tif"] is not None and Path(td["depression_level_tif"]).exists()
+    assert td["depth_tif"] is not None and Path(td["depth_tif"]).exists()
+    assert td["gpkg_path"] is not None and Path(td["gpkg_path"]).exists()
+
+    # 4. run_pipeline exposes green_ampt and returns fsm_hydrograph_csv in FSM mode.
+    pipe_out = tmp_path / "pipe_fsm"
+    pr = lidar_rs.run_pipeline(
+        TEST_DATA / "dem.tif",
+        pipe_out,
+        min_size=1000,
+        rain_duration_h=10.0,
+        time_step_h=5.0,
+        routing="fsm",
+        green_ampt=(0.5, 10.0, 0.3),
+        save_rasters=False,
+        export_vectors=False,
+        export_graph=False,
+    )
+    assert pr["fsm_hydrograph_csv"] is not None and Path(pr["fsm_hydrograph_csv"]).exists()
+
+    # 5. lidar_to_dsm accepts a bare str for return_kinds without splitting into characters.
+    las_path = tmp_path / "single_ret.las"
+    lidar_rs.write_lidar(
+        las_path,
+        np.array([500_000.0, 500_001.0, 500_000.0, 500_001.0]),
+        np.array([4_500_000.0, 4_500_000.0, 4_500_001.0, 4_500_001.0]),
+        np.array([10.0, 10.5, 11.0, 11.5]),
+        return_number=np.array([1, 1, 1, 1], dtype=np.uint8),
+        number_of_returns=np.array([1, 1, 1, 1], dtype=np.uint8),
+    )
+    dsm_out = tmp_path / "dsm_first.tif"
+    w, h = lidar_rs.lidar_to_dsm(las_path, dsm_out, resolution=1.0, return_kinds="single")
+    assert w > 0 and h > 0 and dsm_out.exists()

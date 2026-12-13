@@ -3165,7 +3165,7 @@ fn burn_streams(
 }
 
 #[pyfunction]
-#[pyo3(signature = (sink_arr, dem_arr=None, min_size=1000, min_depth=0.3, topology="D8", dem_is_refined=false, max_rating_curve_points=None, no_data=None, cell_size=1.0, geotransform=None, crs=None))]
+#[pyo3(signature = (sink_arr, dem_arr=None, min_size=1000, min_depth=0.3, topology="D8", dem_is_refined=false, max_rating_curve_points=None, no_data=None, cell_size=1.0, geotransform=None, crs=None, dem_no_data=None))]
 #[allow(clippy::too_many_arguments)]
 fn delineate_depressions_merge_tree<'py>(
     py: Python<'py>,
@@ -3180,13 +3180,14 @@ fn delineate_depressions_merge_tree<'py>(
     cell_size: f64,
     geotransform: Option<[f64; 6]>,
     crs: Option<&str>,
+    dem_no_data: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let topo = parse_topology(topology)?;
     let sink = from_py_array2_spatial(sink_arr, no_data, cell_size, geotransform, crs)?;
     let out_gt = sink.geotransform;
     let out_crs = crs_to_py(&sink.projection);
     let dem = dem_arr
-        .map(|a| from_py_array2_spatial(a, no_data, cell_size, Some(out_gt), crs))
+        .map(|a| from_py_array2_spatial(a, dem_no_data, cell_size, Some(out_gt), crs))
         .transpose()?;
     let opts = MergeTreeOptions {
         min_size,
@@ -4072,7 +4073,7 @@ fn simulate_inundation_array<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (in_dem, out_dir, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, rain_intensity_cm_h=5.0, rain_duration_h=50.0, time_step_h=1.0, breach_max_depth=None, breach_max_length=40, culverts_vector=None, runoff_coeff_path=None, infiltration_path=None, antecedent_depth_path=None, hyetograph=None, stream_vector=None, use_f32=false, save_rasters=true, export_vectors=true, export_graph=true, compress=false, routing="static", delineation_method="level_set"))]
+#[pyo3(signature = (in_dem, out_dir, kernel_size=3, min_size=1000, min_depth=0.3, interval=0.3, rain_intensity_cm_h=5.0, rain_duration_h=50.0, time_step_h=1.0, breach_max_depth=None, breach_max_length=40, culverts_vector=None, runoff_coeff_path=None, infiltration_path=None, antecedent_depth_path=None, hyetograph=None, stream_vector=None, use_f32=false, save_rasters=true, export_vectors=true, export_graph=true, compress=false, routing="static", delineation_method="level_set", green_ampt=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline<'py>(
     py: Python<'py>,
@@ -4100,9 +4101,21 @@ fn run_pipeline<'py>(
     compress: bool,
     routing: &str,
     delineation_method: &str,
+    green_ampt: Option<(f64, f64, f64)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let routing_mode = parse_routing_mode(routing)?;
     let delin_method = parse_delineation_method(delineation_method)?;
+    let green_ampt_params = green_ampt
+        .map(|(ks_cm_h, psi_cm, delta_theta)| {
+            let p = GreenAmptParams {
+                ks_cm_h,
+                psi_cm,
+                delta_theta,
+            };
+            p.validate().map_err(to_py_err)?;
+            Ok::<_, PyErr>(p)
+        })
+        .transpose()?;
     let in_dem = in_dem.to_string();
     let out_dir = out_dir.to_string();
     let breach = breach_max_depth.map(|md| BreachOptions {
@@ -4130,6 +4143,7 @@ fn run_pipeline<'py>(
         infiltration_path: infiltration_path.map(PathBuf::from),
         antecedent_depth_path: antecedent_depth_path.map(PathBuf::from),
         hyetograph,
+        green_ampt: green_ampt_params,
         stream_vector: stream_vector.map(PathBuf::from),
         use_f32,
         save_rasters,
@@ -4194,6 +4208,10 @@ fn run_pipeline<'py>(
         "fsm_basins_csv",
         opt_path_to_py(res.fsm_basins_csv.as_ref()),
     )?;
+    dict.set_item(
+        "fsm_hydrograph_csv",
+        opt_path_to_py(res.fsm_hydrograph_csv.as_ref()),
+    )?;
     if let Some(ref mb) = res.fsm_mass_balance {
         dict.set_item("fsm_mass_balance", fsm_mass_balance_to_dict(py, mb)?)?;
     } else {
@@ -4251,6 +4269,16 @@ fn delineate_depressions_tiled<'py>(
     dict.set_item("num_tiles", res.num_tiles)?;
     dict.set_item("max_level", res.max_level)?;
     dict.set_item("csv_path", res.csv_path.to_string_lossy().as_ref())?;
+    dict.set_item(
+        "depression_id_tif",
+        opt_path_to_py(res.depression_id_tif.as_ref()),
+    )?;
+    dict.set_item(
+        "depression_level_tif",
+        opt_path_to_py(res.depression_level_tif.as_ref()),
+    )?;
+    dict.set_item("depth_tif", opt_path_to_py(res.depth_tif.as_ref()))?;
+    dict.set_item("gpkg_path", opt_path_to_py(res.gpkg_path.as_ref()))?;
     let deps = PyList::empty(py);
     for d in &res.depressions {
         deps.append(nested_dep_to_dict(py, d)?)?;

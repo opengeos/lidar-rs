@@ -829,16 +829,25 @@ fn call_preview(
             if let Some(text) = item["text"].as_str() {
                 if text.contains(&temp_phrase) {
                     item["text"] = Value::String(text.replace(&temp_phrase, replacement));
-                } else if let Ok(mut parsed) = serde_json::from_str::<Value>(text)
-                    && let Some(obj) = parsed.as_object_mut()
-                    && obj.get("output").and_then(Value::as_str) == Some(temp_path_str.as_ref())
-                {
-                    obj.insert("output".into(), Value::Null);
-                    obj.insert("inline_image".into(), Value::Bool(png.is_some()));
-                    item["text"] = Value::String(parsed.to_string());
+                } else {
+                    // When verbose diagnostics are appended after stdout JSON (`preview -v --json`),
+                    // parse and rewrite the leading JSON object while preserving any trailing stderr.
+                    let mut de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+                    if let Some(Ok(mut parsed)) = de.next()
+                        && let Some(obj) = parsed.as_object_mut()
+                        && obj.get("output").and_then(Value::as_str) == Some(temp_path_str.as_ref())
+                    {
+                        let suffix = &text[de.byte_offset()..];
+                        obj.insert("output".into(), Value::Null);
+                        obj.insert("inline_image".into(), Value::Bool(png.is_some()));
+                        let mut rewritten = parsed.to_string();
+                        rewritten.push_str(suffix);
+                        item["text"] = Value::String(rewritten);
+                    }
                 }
             }
         }
+        let mut oversized_preview = false;
         match png {
             Some(bytes) => {
                 content.push(json!({
@@ -848,6 +857,7 @@ fn call_preview(
                 }));
             }
             None => {
+                oversized_preview = true;
                 content.push(json!({
                     "type": "text",
                     "text": format!(
@@ -856,6 +866,9 @@ fn call_preview(
                     )
                 }));
             }
+        }
+        if oversized_preview {
+            res["isError"] = Value::Bool(true);
         }
     }
     result
@@ -1213,26 +1226,39 @@ pub fn serve_with_allowed_dirs(
             match read_bounded_line(&mut stdin, MAX_REQUEST_LINE_BYTES)? {
                 BoundedLine::Eof => break,
                 BoundedLine::TooLarge => {
-                    let _ = send.send(
-                        error(
-                            &Value::Null,
-                            INVALID_REQUEST,
-                            "JSON-RPC message exceeds maximum size limit",
+                    if send
+                        .send(
+                            error(
+                                &Value::Null,
+                                INVALID_REQUEST,
+                                "JSON-RPC message exceeds maximum size limit",
+                            )
+                            .to_string(),
                         )
-                        .to_string(),
-                    );
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 BoundedLine::InvalidUtf8 => {
-                    let _ = send.send(
-                        error(&Value::Null, PARSE_ERROR, "message is not valid UTF-8").to_string(),
-                    );
+                    if send
+                        .send(
+                            error(&Value::Null, PARSE_ERROR, "message is not valid UTF-8")
+                                .to_string(),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 BoundedLine::Line(line) => {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    if let Some(reply) = server.handle(&line) {
-                        let _ = send.send(reply);
+                    if let Some(reply) = server.handle(&line)
+                        && send.send(reply).is_err()
+                    {
+                        break;
                     }
                 }
             }

@@ -145,6 +145,10 @@ class TiledDelineationResult(TypedDict):
     num_tiles: int
     max_level: int
     csv_path: str
+    depression_id_tif: str | None
+    depression_level_tif: str | None
+    depth_tif: str | None
+    gpkg_path: str | None
     depressions: list[DepressionRecord]
 
 
@@ -483,6 +487,7 @@ class PipelineResult(TypedDict):
     connectivity_graphml: str | None
     routing: str
     fsm_basins_csv: str | None
+    fsm_hydrograph_csv: str | None
     fsm_mass_balance: FsmMassBalance | None
 
 

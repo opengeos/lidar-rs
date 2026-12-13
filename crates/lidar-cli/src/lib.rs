@@ -24,33 +24,30 @@ use lidar::{
     AnimateInundationOptions, BreachMode, BreachOptions, BurnCulvertsOptions, BurnStreamsOptions,
     CatchmentHierarchyOptions, DelineateCatchmentsOptions, DelineateFlowPathsOptions,
     DelineateOptions, DelineationMethod, ExecutionControl, ExtractSinksOptions,
-    FeaturePreservingOptions, ForcingInput, FsmForcing, GreenAmptParams, HillshadeOptions,
-    InMemoryFullPipelineOptions, InundationForcing, MergeTreeOptions, RasterOutputOptions,
-    RatingCurvesFromDemOptions, RecessionOptions, RoutingMode, RunPipelineOptions,
-    SimulateInundationAdvancedOptions, SimulateInundationOptions, SpillAttenuationOptions,
-    SynthesizeCulvertsOptions, TiledDelineationOptions, TiledOutputOptions, Topology, add_crs,
-    animate_inundation, attenuate_fsm_hydrograph_with_options, bilateral_filter_file,
-    breach_depressions_file, burn_culverts_file, burn_streams_file, clip_image_with_options,
-    compute_fsm_hazard_rasters, compute_hand, compute_hand_from_threshold,
+    FeaturePreservingOptions, ForcingInput, GreenAmptParams, HillshadeOptions,
+    InMemoryFullPipelineOptions, MergeTreeOptions, RasterOutputOptions, RatingCurvesFromDemOptions,
+    RecessionOptions, RoutingMode, RunPipelineOptions, SimulateInundationAdvancedOptions,
+    SimulateInundationOptions, SpillAttenuationOptions, SynthesizeCulvertsOptions,
+    TiledDelineationOptions, TiledOutputOptions, Topology, add_crs, animate_inundation,
+    bilateral_filter_file, breach_depressions_file, burn_culverts_file, burn_streams_file,
+    clip_image_with_options, compute_hand, compute_hand_from_threshold,
     compute_rating_curves_from_dem, compute_twi, connectivity_graph_to_graphml_string,
     csv_points_to_vector, delineate_catchment_hierarchy, delineate_catchments,
-    delineate_depressions, delineate_depressions_in_memory,
-    delineate_depressions_merge_tree_in_memory_with_control,
+    delineate_depressions, delineate_depressions_merge_tree_in_memory_with_control,
     delineate_depressions_merge_tree_with_dem_in_memory_with_control,
     delineate_depressions_tiled_with_control, delineate_flow_paths, delineate_mounts,
     dinf_flow_accumulation, dinf_flow_direction, export_inundation_frames_png, extract_sinks,
-    extract_sinks_in_memory, feature_preserving_smoothing_file, flip_dem_file,
-    gaussian_filter_file, image_to_cog, join_csv_to_vector, load_dem_for_preview, load_raster,
-    mean_filter_file, median_filter, median_filter_file, mfd_flow_accumulation,
-    mosaic_with_options, parse_resampling, polygonize, rating_curves_to_csv_string,
-    render_dem_preview_png_bytes, render_inundation_frame_png_bytes, reproject_image_with_options,
-    resample_with_options, run_full_pipeline_in_memory, run_pipeline_with_control, save_raster,
-    scs_curve_number_runoff, scs_curve_number_runoff_scalar, scs_curve_number_runoff_with_ia,
-    scs_type2_hyetograph, simulate_fill_spill_merge_with_green_ampt_in_memory, simulate_inundation,
-    simulate_inundation_advanced, simulate_post_storm_recession, synthesize_culverts,
+    feature_preserving_smoothing_file, flip_dem_file, gaussian_filter_file, image_to_cog,
+    join_csv_to_vector, load_dem_for_preview, load_raster, mean_filter_file, median_filter_file,
+    mfd_flow_accumulation, mosaic_with_options, parse_resampling, polygonize,
+    rating_curves_to_csv_string, render_dem_preview_png_bytes, render_inundation_frame_png_bytes,
+    reproject_image_with_options, resample_with_options, run_full_pipeline_in_memory_with_control,
+    run_pipeline_with_control, save_raster, scs_curve_number_runoff,
+    scs_curve_number_runoff_scalar, scs_curve_number_runoff_with_ia, scs_type2_hyetograph,
+    simulate_inundation, simulate_inundation_advanced, synthesize_culverts,
     uniform_runoff_coeff_raster_for_cn, write_connectivity_graph_edges_csv,
     write_connectivity_graph_json, write_connectivity_graphml, write_depressions_csv,
-    write_fsm_hazard_rasters, write_fsm_hydrograph_csv, write_rating_curves_csv,
+    write_rating_curves_csv,
 };
 #[cfg(feature = "download")]
 use lidar::{
@@ -440,6 +437,13 @@ struct PipelineConfig {
     green_ampt_ks: Option<f64>,
     green_ampt_psi: Option<f64>,
     green_ampt_dtheta: Option<f64>,
+    hazard_dir: Option<PathBuf>,
+    recession_et_cm_h: Option<f64>,
+    recession_seepage_cm_h: Option<f64>,
+    recession_max_h: Option<f64>,
+    attenuate_travel_time_h: Option<f64>,
+    attenuate_dt_h: Option<f64>,
+    attenuate_reservoirs: Option<usize>,
     streams: Option<PathBuf>,
     use_f32: Option<bool>,
     no_rasters: Option<bool>,
@@ -878,11 +882,11 @@ struct PipelineArgs {
     #[arg(long)]
     attenuate_travel_time_h: Option<f64>,
     /// Output sampling interval in hours for attenuated FSM hydrograph (default 0.25)
-    #[arg(long, default_value_t = 0.25)]
-    attenuate_dt_h: f64,
+    #[arg(long)]
+    attenuate_dt_h: Option<f64>,
     /// Number of equal linear reservoirs in series for FSM hydrograph attenuation (default 2)
-    #[arg(long, default_value_t = 2)]
-    attenuate_reservoirs: usize,
+    #[arg(long)]
+    attenuate_reservoirs: Option<usize>,
     /// Optional stream network vector (.gpkg, .geojson, .shp) for distance-to-stream graph metrics
     #[arg(long)]
     streams: Option<PathBuf>,
@@ -2024,6 +2028,7 @@ fn dispatch(
             kernel_size,
             json,
         } => {
+            ensure_no_cli_path_collision(&input, &output)?;
             mean_filter_file(&input, kernel_size, Some(&output))?;
             if json {
                 print_json(&json!({
@@ -2040,6 +2045,7 @@ fn dispatch(
             kernel_size,
             json,
         } => {
+            ensure_no_cli_path_collision(&input, &output)?;
             median_filter_file(&input, kernel_size, Some(&output))?;
             if json {
                 print_json(&json!({
@@ -2056,6 +2062,7 @@ fn dispatch(
             sigma,
             json,
         } => {
+            ensure_no_cli_path_collision(&input, &output)?;
             gaussian_filter_file(&input, sigma, Some(&output))?;
             if json {
                 print_json(&json!({
@@ -2132,13 +2139,18 @@ fn dispatch(
             if let Some(ref p) = accumulation {
                 ensure_no_cli_path_collision(&input, p)?;
             }
+            if let (Some(dir_p), Some(acc_p)) = (&direction, &accumulation) {
+                ensure_no_cli_path_collision(dir_p, acc_p)?;
+            }
             let dem = load_raster::<f64>(&input, None)?;
             if let Some(ref dir_path) = direction {
                 let dir = dinf_flow_direction(&dem)?;
+                ensure_parent_dir(dir_path)?;
                 save_raster(&dir, dir_path, Some("dinf_flow_direction"), compress)?;
             }
             if let Some(ref acc_path) = accumulation {
                 let acc = dinf_flow_accumulation(&dem)?;
+                ensure_parent_dir(acc_path)?;
                 save_raster(&acc, acc_path, Some("dinf_flow_accumulation"), compress)?;
             }
             if json {
@@ -2168,6 +2180,7 @@ fn dispatch(
             ensure_no_cli_path_collision(&input, &output)?;
             let dem = load_raster::<f64>(&input, None)?;
             let acc = mfd_flow_accumulation(&dem, exponent)?;
+            ensure_parent_dir(&output)?;
             save_raster(&acc, &output, Some("mfd_flow_accumulation"), compress)?;
             if json {
                 print_json(&json!({
@@ -2197,6 +2210,7 @@ fn dispatch(
                 None => None,
             };
             let twi = compute_twi(&dem, fa.as_ref())?;
+            ensure_parent_dir(&output)?;
             save_raster(&twi, &output, Some("twi"), compress)?;
             if json {
                 print_json(&json!({
@@ -2238,6 +2252,7 @@ fn dispatch(
                 let thresh = stream_threshold.unwrap_or(100.0);
                 compute_hand_from_threshold(&dem, thresh)?
             };
+            ensure_parent_dir(&output)?;
             save_raster(&hand, &output, Some("hand"), compress)?;
             if json {
                 print_json(&json!({
@@ -2294,7 +2309,6 @@ fn dispatch(
             compress,
             json,
         } => {
-            std::fs::create_dir_all(&out_dir)?;
             let id_path = out_dir.join("depression_id.tif");
             let lvl_path = out_dir.join("depression_level.tif");
             let csv_path = out_dir.join("depressions_info.csv");
@@ -2326,6 +2340,7 @@ fn dispatch(
                     &sink_arr, &opts, &control,
                 )?,
             };
+            std::fs::create_dir_all(&out_dir)?;
             save_raster(
                 &res.depressions.depression_id,
                 &id_path,
@@ -2498,6 +2513,7 @@ fn dispatch(
             delta,
             json,
         } => {
+            ensure_no_cli_path_collision(&input, &output)?;
             flip_dem_file(&input, delta, Some(&output))?;
             if json {
                 print_json(&json!({
@@ -3149,6 +3165,18 @@ fn dispatch(
                     ));
                 }
             };
+            let hazard_dir = hazard_dir.or(cfg.hazard_dir);
+            let recession_et_cm_h = recession_et_cm_h.or(cfg.recession_et_cm_h);
+            let recession_seepage_cm_h = recession_seepage_cm_h.or(cfg.recession_seepage_cm_h);
+            let recession_max_h = recession_max_h.or(cfg.recession_max_h);
+            let attenuate_travel_time_h = attenuate_travel_time_h.or(cfg.attenuate_travel_time_h);
+            let att_defaults = SpillAttenuationOptions::default();
+            let attenuate_dt_h = attenuate_dt_h
+                .or(cfg.attenuate_dt_h)
+                .unwrap_or(att_defaults.dt_h);
+            let attenuate_reservoirs = attenuate_reservoirs
+                .or(cfg.attenuate_reservoirs)
+                .unwrap_or(att_defaults.num_reservoirs);
             let want_recession = recession_et_cm_h.is_some()
                 || recession_seepage_cm_h.is_some()
                 || recession_max_h.is_some();
@@ -3160,6 +3188,22 @@ fn dispatch(
                         .into(),
                 ));
             }
+            let fsm_recession = if want_recession {
+                let defaults = RecessionOptions::default();
+                Some(RecessionOptions {
+                    et_cm_h: recession_et_cm_h.unwrap_or(defaults.et_cm_h),
+                    seepage_cm_h: recession_seepage_cm_h.unwrap_or(defaults.seepage_cm_h),
+                    max_recession_h: recession_max_h.unwrap_or(defaults.max_recession_h),
+                })
+            } else {
+                None
+            };
+            let fsm_attenuation = attenuate_travel_time_h.map(|tt_h| SpillAttenuationOptions {
+                mean_travel_time_h: tt_h,
+                dt_h: attenuate_dt_h,
+                num_reservoirs: attenuate_reservoirs,
+                tail_duration_h: None,
+            });
             let use_f32 = use_f32.or(cfg.use_f32).unwrap_or(false);
             let no_rasters = no_rasters.or(cfg.no_rasters).unwrap_or(false);
             let no_vectors = no_vectors.or(cfg.no_vectors).unwrap_or(false);
@@ -3300,6 +3344,9 @@ fn dispatch(
                 antecedent_depth_path: antecedent_depth,
                 hyetograph,
                 green_ampt,
+                fsm_hazard_dir: hazard_dir,
+                fsm_recession,
+                fsm_attenuation,
                 stream_vector: streams,
                 use_f32,
                 save_rasters: !no_rasters,
@@ -3309,143 +3356,15 @@ fn dispatch(
             };
             let control = make_progress_control(verbosity);
             let res = run_pipeline_with_control(&input, &out_dir, &opts, &control)?;
-
-            // Optional post-storm FSM analyses (hazard rasters, post-storm recession,
-            // Nash-cascade hydrograph attenuation).
-            let mut hazard_paths: Option<(PathBuf, PathBuf, PathBuf)> = None;
-            let mut recession_paths: Option<(PathBuf, PathBuf)> = None;
-            let mut attenuated_csv: Option<PathBuf> = None;
-            if want_post_fsm {
-                let mut dem_post = load_raster::<f64>(&input, None)?;
-                if opts.kernel_size > 1 {
-                    dem_post = median_filter(&dem_post, opts.kernel_size)?;
-                }
-                if let Some(ref culv) = opts.culverts_vector {
-                    let (burned, _) = lidar::burn_culverts(&dem_post, culv, &opts.burn_culverts)?;
-                    dem_post = burned;
-                }
-                if let Some(ref b_opts) = opts.breach {
-                    dem_post = lidar::breach_depressions(&dem_post, b_opts)?;
-                }
-                let sinks_post =
-                    extract_sinks_in_memory(&dem_post, opts.simulation.min_size, Topology::D8)?;
-                let deps_post = match opts.delineation_method {
-                    DelineationMethod::LevelSet => delineate_depressions_in_memory(
-                        &sinks_post.sink,
-                        opts.simulation.min_size,
-                        opts.simulation.min_depth,
-                        opts.simulation.interval,
-                    )?,
-                    DelineationMethod::MergeTree => {
-                        let mt = lidar::delineate_depressions_merge_tree_with_dem_in_memory(
-                            &sinks_post.sink,
-                            &sinks_post.dem_refined,
-                            &MergeTreeOptions {
-                                min_size: opts.simulation.min_size,
-                                min_depth: opts.simulation.min_depth,
-                                topology: Topology::D8,
-                                dem_is_refined: true,
-                                max_rating_curve_points: Some(0),
-                            },
-                        )?;
-                        mt.depressions
-                    }
-                };
-                let rc_arr = opts
-                    .runoff_coeff_path
-                    .as_deref()
-                    .map(|p| load_raster::<f64>(p, None))
-                    .transpose()?;
-                let inf_arr = opts
-                    .infiltration_path
-                    .as_deref()
-                    .map(|p| load_raster::<f64>(p, None))
-                    .transpose()?;
-                let ant_arr = opts
-                    .antecedent_depth_path
-                    .as_deref()
-                    .map(|p| load_raster::<f64>(p, None))
-                    .transpose()?;
-                let fsm_forcing = FsmForcing {
-                    base: InundationForcing {
-                        runoff_coeff: rc_arr.as_ref(),
-                        infiltration_cm_h: inf_arr.as_ref(),
-                        antecedent_depth: ant_arr.as_ref(),
-                        hyetograph: opts.hyetograph.as_deref(),
-                    },
-                    green_ampt: opts.green_ampt,
-                    green_ampt_substep_h: None,
-                };
-                let fsm_res = simulate_fill_spill_merge_with_green_ampt_in_memory(
-                    &sinks_post.dem_refined,
-                    &sinks_post.sink,
-                    &deps_post,
-                    &opts.simulation,
-                    &fsm_forcing,
-                )?;
-                if let Some(ref hdir) = hazard_dir {
-                    let hazards = compute_fsm_hazard_rasters(
-                        &sinks_post.dem_refined,
-                        &fsm_res.fill_time,
-                        &deps_post,
-                        &fsm_res,
-                        fsm_res.mass_balance.duration_h,
-                    )?;
-                    hazard_paths = Some(write_fsm_hazard_rasters(&hazards, hdir, compress)?);
-                }
-                if want_recession {
-                    let defaults = RecessionOptions::default();
-                    let rec_opts = RecessionOptions {
-                        et_cm_h: recession_et_cm_h.unwrap_or(defaults.et_cm_h),
-                        seepage_cm_h: recession_seepage_cm_h.unwrap_or(defaults.seepage_cm_h),
-                        max_recession_h: recession_max_h.unwrap_or(defaults.max_recession_h),
-                    };
-                    let rec = simulate_post_storm_recession(
-                        &sinks_post.dem_refined,
-                        &deps_post,
-                        &fsm_res,
-                        &rec_opts,
-                    )?;
-                    let drain_tif = out_dir.join("fsm_recession_drain_time.tif");
-                    let curve_csv = out_dir.join("fsm_recession_curve.csv");
-                    save_raster(
-                        &rec.drain_time_h,
-                        &drain_tif,
-                        Some("fsm_recession_drain_time"),
-                        compress,
-                    )?;
-                    let mut csv_buf =
-                        String::from("time_h,stored_vol_m3,inundated_area_m2,wet_basin_count\n");
-                    for pt in &rec.curve {
-                        use std::fmt::Write as _;
-                        let _ = writeln!(
-                            csv_buf,
-                            "{:.6},{:.4},{:.4},{}",
-                            pt.time_h, pt.stored_vol_m3, pt.inundated_area_m2, pt.wet_basin_count
-                        );
-                    }
-                    std::fs::write(&curve_csv, csv_buf)?;
-                    recession_paths = Some((drain_tif, curve_csv));
-                }
-                if let Some(tt_h) = attenuate_travel_time_h {
-                    let att_opts = SpillAttenuationOptions {
-                        mean_travel_time_h: tt_h,
-                        dt_h: attenuate_dt_h,
-                        num_reservoirs: attenuate_reservoirs,
-                        tail_duration_h: None,
-                    };
-                    let attenuated =
-                        attenuate_fsm_hydrograph_with_options(&fsm_res.hydrograph, &att_opts)?;
-                    let att_path = out_dir.join("fsm_hydrograph_attenuated.csv");
-                    write_fsm_hydrograph_csv(&attenuated, &att_path)?;
-                    attenuated_csv = Some(att_path);
-                }
-            }
             if json {
                 let mut val = serde_json::to_value(&res)
                     .map_err(|e| lidar::Error::Algorithm(e.to_string()))?;
                 if let Some(obj) = val.as_object_mut() {
-                    if let Some((ref md, ref wse, ref dur)) = hazard_paths {
+                    if let (Some(md), Some(wse), Some(dur)) = (
+                        res.fsm_hazard_max_depth_tif.as_ref(),
+                        res.fsm_hazard_wse_tif.as_ref(),
+                        res.fsm_hazard_duration_tif.as_ref(),
+                    ) {
                         obj.insert(
                             "fsm_hazard_rasters".into(),
                             json!({
@@ -3455,7 +3374,10 @@ fn dispatch(
                             }),
                         );
                     }
-                    if let Some((ref dt, ref rc)) = recession_paths {
+                    if let (Some(dt), Some(rc)) = (
+                        res.fsm_recession_drain_time_tif.as_ref(),
+                        res.fsm_recession_curve_csv.as_ref(),
+                    ) {
                         obj.insert(
                             "fsm_recession".into(),
                             json!({
@@ -3463,9 +3385,6 @@ fn dispatch(
                                 "recession_curve_csv": rc,
                             }),
                         );
-                    }
-                    if let Some(ref att) = attenuated_csv {
-                        obj.insert("fsm_hydrograph_attenuated_csv".into(), json!(att));
                     }
                 }
                 print_json(&val)?;
@@ -3494,16 +3413,23 @@ fn dispatch(
                 if let Some(ref p) = res.fsm_basins_csv {
                     println!("  FSM basins CSV:   {}", p.display());
                 }
-                if let Some((ref md, ref wse, ref dur)) = hazard_paths {
+                if let (Some(md), Some(wse), Some(dur)) = (
+                    res.fsm_hazard_max_depth_tif.as_ref(),
+                    res.fsm_hazard_wse_tif.as_ref(),
+                    res.fsm_hazard_duration_tif.as_ref(),
+                ) {
                     println!("  FSM max depth:    {}", md.display());
                     println!("  FSM WSE:          {}", wse.display());
                     println!("  FSM duration:     {}", dur.display());
                 }
-                if let Some((ref dt, ref rc)) = recession_paths {
+                if let (Some(dt), Some(rc)) = (
+                    res.fsm_recession_drain_time_tif.as_ref(),
+                    res.fsm_recession_curve_csv.as_ref(),
+                ) {
                     println!("  FSM drain time:   {}", dt.display());
                     println!("  FSM recession:    {}", rc.display());
                 }
-                if let Some(ref att) = attenuated_csv {
+                if let Some(ref att) = res.fsm_hydrograph_attenuated_csv {
                     println!("  FSM attenuated:   {}", att.display());
                 }
                 if let Some(ref mb) = res.fsm_mass_balance {
@@ -4348,7 +4274,8 @@ fn dispatch(
                 }
             }
             let dem = load_raster::<f64>(&input, None)?;
-            let pipe = run_full_pipeline_in_memory(
+            let control = make_progress_control(verbosity);
+            let pipe = run_full_pipeline_in_memory_with_control(
                 &dem,
                 &InMemoryFullPipelineOptions {
                     kernel_size: kernel,
@@ -4366,6 +4293,7 @@ fn dispatch(
                     stream_vector: streams.as_deref(),
                     ..Default::default()
                 },
+                &control,
             )?;
             let graph = pipe.connectivity_graph;
             if let Some(out_path) = output {
@@ -4439,6 +4367,15 @@ fn dispatch(
         );
     }
 
+    Ok(())
+}
+
+fn ensure_parent_dir(path: &Path) -> lidar::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     Ok(())
 }
 

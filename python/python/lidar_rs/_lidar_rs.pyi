@@ -321,6 +321,7 @@ def delineate_depressions_merge_tree(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    dem_no_data: float | None = None,
 ) -> MergeTreeResult: ...
 
 def attenuate_fsm_hydrograph(
@@ -516,6 +517,7 @@ def run_pipeline(
     compress: bool = False,
     routing: str = "static",
     delineation_method: str = "level_set",
+    green_ampt: tuple[float, float, float] | None = None,
 ) -> PipelineResult: ...
 
 def breach_depressions(

@@ -965,12 +965,17 @@ def lidar_to_dsm(
     method: str = "statistics",
     window_size: int = 0,
     classifications: Sequence[int] | None = None,
-    return_kinds: Sequence[str] | None = None,
+    return_kinds: str | Sequence[str] | None = None,
     *,
     compress: bool = False,
     cog: bool = False,
 ) -> tuple[int, int]:
     """Grid a LiDAR point cloud into a Digital Surface Model (DSM) GeoTIFF or COG."""
+    rk = (
+        [return_kinds]
+        if isinstance(return_kinds, str)
+        else (list(return_kinds) if return_kinds is not None else None)
+    )
     cols, rows = _lidar_rs.lidar_to_dsm(
         _as_path_str(filename),
         _as_path_str(output),
@@ -982,7 +987,7 @@ def lidar_to_dsm(
         method,
         int(window_size),
         [int(c) for c in classifications] if classifications is not None else None,
-        list(return_kinds) if return_kinds is not None else None,
+        rk,
         bool(compress),
         bool(cog),
     )
@@ -2017,14 +2022,16 @@ def delineate_depressions_merge_tree(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    dem_no_data: float | None = None,
 ) -> MergeTreeResult:
     """Delineate exact bottom-up Union-Find merge-tree depressions and continuous rating curves."""
     arr, gt, resolved_crs, nd = extract_spatial_array(
         sink_arr, geotransform=geotransform, crs=crs, no_data=no_data
     )
     dem_np: NDArray[np.float64] | None = None
+    dem_nd: float | None = dem_no_data
     if dem_arr is not None:
-        dem_np, dgt, dcrs, _dnd = extract_spatial_array(dem_arr, no_data=nd)
+        dem_np, dgt, dcrs, dem_nd = extract_spatial_array(dem_arr, no_data=dem_no_data)
         _check_aux_grid_alignment(
             "dem_arr",
             dgt,
@@ -2046,6 +2053,7 @@ def delineate_depressions_merge_tree(
         float(cell_size),
         gt,
         resolved_crs,
+        dem_nd,
     )
 
 
@@ -2418,9 +2426,9 @@ def compute_rating_curves(
         if raw_lvl is not None:
             dep_lvl_arr = np.ascontiguousarray(raw_lvl, dtype=np.int32)
         dep_list = list(depressions["depressions"])
-        if gt is None and depressions.get("geotransform") is not None:
-            raw_gt = depressions["geotransform"]
-            gt = (
+        raw_gt = depressions.get("geotransform")
+        dep_gt: Geotransform | None = (
+            (
                 float(raw_gt[0]),
                 float(raw_gt[1]),
                 float(raw_gt[2]),
@@ -2428,8 +2436,25 @@ def compute_rating_curves(
                 float(raw_gt[4]),
                 float(raw_gt[5]),
             )
-        if resolved_crs is None and depressions.get("crs") is not None:
-            resolved_crs = str(depressions["crs"])
+            if raw_gt is not None
+            else None
+        )
+        raw_crs = depressions.get("crs")
+        dep_crs = str(raw_crs) if raw_crs is not None else None
+        if gt is not None or resolved_crs is not None:
+            _check_aux_grid_alignment(
+                "depressions",
+                dep_gt,
+                dep_crs,
+                gt,
+                resolved_crs,
+                dem_shape=(int(arr.shape[0]), int(arr.shape[1])),
+                cell_size=float(cell_size),
+            )
+        if gt is None and dep_gt is not None:
+            gt = dep_gt
+        if resolved_crs is None and dep_crs is not None:
+            resolved_crs = dep_crs
 
     return _lidar_rs.compute_rating_curves(
         arr,
@@ -2625,23 +2650,51 @@ def simulate_inundation_array(
     arr, gt, resolved_crs, nd = extract_spatial_array(
         dem_arr, geotransform=geotransform, crs=crs, no_data=no_data
     )
+    dem_shape = (int(arr.shape[0]), int(arr.shape[1]))
     rc: NDArray[np.float64] | None = None
     rc_nd: float | None = runoff_coeff_no_data
     if runoff_coeff_arr is not None:
-        rc, _rc_gt, _rc_crs, rc_nd = extract_spatial_array(
+        rc, rc_gt, rc_crs, rc_nd = extract_spatial_array(
             runoff_coeff_arr, no_data=runoff_coeff_no_data
+        )
+        _check_aux_grid_alignment(
+            "runoff_coeff_arr",
+            rc_gt,
+            rc_crs,
+            gt,
+            resolved_crs,
+            dem_shape=dem_shape,
+            cell_size=float(cell_size),
         )
     inf: NDArray[np.float64] | None = None
     inf_nd: float | None = infiltration_no_data
     if infiltration_arr is not None:
-        inf, _inf_gt, _inf_crs, inf_nd = extract_spatial_array(
+        inf, inf_gt, inf_crs, inf_nd = extract_spatial_array(
             infiltration_arr, no_data=infiltration_no_data
+        )
+        _check_aux_grid_alignment(
+            "infiltration_arr",
+            inf_gt,
+            inf_crs,
+            gt,
+            resolved_crs,
+            dem_shape=dem_shape,
+            cell_size=float(cell_size),
         )
     ant: NDArray[np.float64] | None = None
     ant_nd: float | None = antecedent_depth_no_data
     if antecedent_depth_arr is not None:
-        ant, _ant_gt, _ant_crs, ant_nd = extract_spatial_array(
+        ant, ant_gt, ant_crs, ant_nd = extract_spatial_array(
             antecedent_depth_arr, no_data=antecedent_depth_no_data
+        )
+        _check_aux_grid_alignment(
+            "antecedent_depth_arr",
+            ant_gt,
+            ant_crs,
+            gt,
+            resolved_crs,
+            dem_shape=dem_shape,
+            cell_size=float(cell_size),
         )
     ga_tuple = (
         (float(green_ampt[0]), float(green_ampt[1]), float(green_ampt[2]))
@@ -2707,11 +2760,17 @@ def run_pipeline(
     routing: str = "static",
     *,
     delineation_method: str = "level_set",
+    green_ampt: tuple[float, float, float] | None = None,
 ) -> PipelineResult:
     """Run the all-in-one in-memory hydrology pipeline from a raw DEM file to GeoPackage, CSV, GraphML, and rasters.
 
     Set `routing="fsm"` for dynamic Fill-Spill-Merge cascade mass-balance routing.
     """
+    ga_tuple = (
+        (float(green_ampt[0]), float(green_ampt[1]), float(green_ampt[2]))
+        if green_ampt is not None
+        else None
+    )
     return _lidar_rs.run_pipeline(
         _as_path_str(in_dem),
         _as_path_str(out_dir),
@@ -2741,6 +2800,7 @@ def run_pipeline(
         bool(compress),
         routing,
         delineation_method,
+        ga_tuple,
     )
 
 
