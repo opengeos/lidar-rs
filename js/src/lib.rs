@@ -610,7 +610,7 @@ pub fn compute_twi(bytes: &[u8], filename: &str) -> Result<Vec<u8>, JsValue> {
     write_array2d_tif(&out, "twi.tif")
 }
 
-/// Computes Height Above Nearest Drainage (HAND) using a D-infinity flow-accumulation threshold.
+/// Computes Height Above Nearest Drainage (HAND) using a D8 flow-accumulation threshold.
 #[wasm_bindgen(js_name = computeHand)]
 pub fn compute_hand(
     bytes: &[u8],

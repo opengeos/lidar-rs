@@ -134,7 +134,7 @@ try {
 
 ## Memory Management
 
-`SinksOutput`, `DepressionsOutput`, `CatchmentsOutput`, and `InundationOutput` wrap WebAssembly linear memory allocations. Always call `.free()` (ideally inside a `finally` block) once you have copied the buffers or strings you need.
+`SinksOutput`, `DepressionsOutput`, `MergeTreeOutput`, `CatchmentsOutput`, and `InundationOutput` wrap WebAssembly linear memory allocations. Always call `.free()` (ideally inside a `finally` block) once you have copied the buffers or strings you need.
 
 ## TypeScript Definitions
 

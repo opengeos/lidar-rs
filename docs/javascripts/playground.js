@@ -52,6 +52,7 @@
   let workerSimRunId = 0;
   let workerMountsRunId = 0;
   let activeJobKind = null; // "run" | "gif" | "export" | "treeGif" | null
+  let activeExportCount = 0;
   let treeGifCancelled = false;
 
   let loadedFile = null; // { bytes: Uint8Array, name: string }
@@ -3029,6 +3030,7 @@
           "Simulation worker was reset; click Run simulation to regenerate exports.",
         );
       }
+      activeExportCount += 1;
       activeJobKind = "export";
       setProgress(0.3, `Exporting ${asset}...`, true);
       try {
@@ -3043,7 +3045,8 @@
         );
         data = res.data;
       } finally {
-        if (activeJobKind === "export") {
+        activeExportCount = Math.max(0, activeExportCount - 1);
+        if (activeExportCount === 0 && activeJobKind === "export") {
           activeJobKind = null;
           clearProgress();
         }
