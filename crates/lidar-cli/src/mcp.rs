@@ -1038,13 +1038,19 @@ fn run_child(
     let started = std::time::Instant::now();
     let mut guard = ChildGuard(Some(child));
     let stdout = read_bounded(guard.as_mut().stdout.take().expect("piped stdout"))?;
+    let progress_gate = Arc::new(Mutex::new(true));
     let stderr = match progress {
         Some((token, send)) => read_stderr_with_progress(
             guard.as_mut().stderr.take().expect("piped stderr"),
             token,
             send,
+            Arc::clone(&progress_gate),
         )?,
         None => read_bounded(guard.as_mut().stderr.take().expect("piped stderr"))?,
+    };
+    let close_progress = || {
+        let mut open = progress_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *open = false;
     };
     let status = loop {
         if let Some(status) = guard.as_mut().try_wait()? {
@@ -1052,6 +1058,7 @@ fn run_child(
             break status;
         }
         if cancel.load(Ordering::Relaxed) {
+            close_progress();
             drop(guard);
             // Do not join stdout/stderr reader threads here: if a launcher left a grandchild
             // holding inherited pipe descriptors, joining would block cancellation and hold
@@ -1061,6 +1068,7 @@ fn run_child(
         if let Some(limit) = tool_timeout
             && started.elapsed() >= limit
         {
+            close_progress();
             drop(guard);
             // Same limitation as cancellation above: only the direct child is killed/reaped, so
             // do not join reader threads in case a wrapper launcher left a grandchild open.
@@ -1076,23 +1084,30 @@ fn run_child(
             let rem = limit.saturating_sub(started.elapsed());
             match rx.recv_timeout(rem) {
                 Ok(out) => Ok(out),
-                Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("lidar {name} timed out after {:.1}s", limit.as_secs_f64()),
-                )),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    close_progress();
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("lidar {name} timed out after {:.1}s", limit.as_secs_f64()),
+                    ))
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Ok(BoundedOutput::default()),
             }
         } else {
             Ok(rx.recv().unwrap_or_default())
         }
     };
-    Ok(Some((status, collect(stdout)?, collect(stderr)?)))
+    let out_bytes = collect(stdout)?;
+    let err_bytes = collect(stderr)?;
+    close_progress();
+    Ok(Some((status, out_bytes, err_bytes)))
 }
 
 fn read_stderr_with_progress(
     mut r: impl Read + Send + 'static,
     token: Value,
     send: Sender<String>,
+    progress_gate: Arc<Mutex<bool>>,
 ) -> std::io::Result<Receiver<BoundedOutput>> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
@@ -1132,7 +1147,10 @@ fn read_stderr_with_progress(
                         "method": "notifications/progress",
                         "params": Value::Object(params),
                     });
-                    let _ = send.send(notif.to_string());
+                    let open = progress_gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *open {
+                        let _ = send.send(notif.to_string());
+                    }
                 } else if !line.is_empty() {
                     let room = MAX_OUTPUT.saturating_sub(kept.len());
                     kept.extend_from_slice(&line[..line.len().min(room)]);
@@ -2276,6 +2294,7 @@ mod tests {
             std::io::Cursor::new(fake_stderr.into_bytes()),
             json!("p1"),
             tx,
+            Arc::new(Mutex::new(true)),
         )
         .unwrap();
         let (kept, _total) = handle.recv().unwrap();

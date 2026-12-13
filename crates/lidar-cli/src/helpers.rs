@@ -61,17 +61,29 @@ pub(crate) fn parse_f64_list(s: &str) -> lidar::Result<Vec<f64>> {
 
 #[cfg(feature = "download")]
 pub(crate) fn parse_bbox4(s: &str, flag: &str) -> lidar::Result<[f64; 4]> {
-    let vals = parse_f64_list(s)?;
-    if vals.len() != 4 {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
         return Err(lidar::Error::InvalidArgument(format!(
             "{flag} expects 4 comma-separated numbers (min_x,min_y,max_x,max_y), got {}",
-            vals.len()
+            parts.len()
         )));
     }
-    if vals.iter().any(|v| !v.is_finite()) {
-        return Err(lidar::Error::InvalidArgument(format!(
-            "{flag} coordinates must be finite"
-        )));
+    let mut vals = [0.0f64; 4];
+    for (slot, part) in vals.iter_mut().zip(parts.iter()) {
+        if part.is_empty() {
+            return Err(lidar::Error::InvalidArgument(format!(
+                "{flag} contains an empty coordinate field in '{s}'"
+            )));
+        }
+        let v = part.parse::<f64>().map_err(|_| {
+            lidar::Error::InvalidArgument(format!("{flag} has invalid numeric value: '{part}'"))
+        })?;
+        if !v.is_finite() {
+            return Err(lidar::Error::InvalidArgument(format!(
+                "{flag} coordinates must be finite"
+            )));
+        }
+        *slot = v;
     }
     if vals[0] >= vals[2] || vals[1] >= vals[3] {
         return Err(lidar::Error::InvalidArgument(format!(
@@ -79,7 +91,7 @@ pub(crate) fn parse_bbox4(s: &str, flag: &str) -> lidar::Result<[f64; 4]> {
             vals[0], vals[1], vals[2], vals[3]
         )));
     }
-    Ok([vals[0], vals[1], vals[2], vals[3]])
+    Ok(vals)
 }
 
 /// Parses a positive finite timeout in seconds into a [`Duration`] without overflowing.
@@ -253,24 +265,79 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> lidar::Result<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_no_cli_path_collision(input: &Path, output: &Path) -> lidar::Result<()> {
-    let resolve = |p: &Path| -> PathBuf {
-        std::fs::canonicalize(p).unwrap_or_else(|_| {
-            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-                let parent_dir = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                std::fs::canonicalize(parent_dir)
-                    .map(|cp| cp.join(name))
-                    .unwrap_or_else(|_| p.to_path_buf())
-            } else {
-                p.to_path_buf()
-            }
-        })
+fn normalize_prospective_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
     };
-    if resolve(input) == resolve(output) {
+
+    // Collapse lexical `.` and `..` first so paths like `new/../summary.json` resolve
+    // cleanly even when `new/` does not exist yet on disk.
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let mut prefix_or_root = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => prefix_or_root.push(p.as_os_str()),
+            Component::RootDir => prefix_or_root.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(s) => stack.push(s.to_os_string()),
+        }
+    }
+    let mut normalized = prefix_or_root;
+    for part in stack {
+        normalized.push(part);
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+
+    // Canonicalize the deepest existing ancestor and re-attach remaining trailing components.
+    let mut suffix = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+    }
+    false
+}
+
+pub(crate) fn ensure_no_cli_path_collision(input: &Path, output: &Path) -> lidar::Result<()> {
+    if same_existing_file(input, output)
+        || normalize_prospective_path(input) == normalize_prospective_path(output)
+    {
         return Err(lidar::Error::InvalidArgument(format!(
             "output '{}' would overwrite input '{}'",
             output.display(),

@@ -1055,10 +1055,10 @@ pub(crate) struct StreamLidarArgs {
     /// Output point cloud file (.laz, .las, .copc.laz, .ply, .e57)
     pub(crate) output: PathBuf,
     /// Optional WGS 84 bounding box filter (min_lon,min_lat,max_lon,max_lat)
-    #[arg(long, value_name = "MINX,MINY,MAXX,MAXY")]
+    #[arg(long, allow_hyphen_values = true, value_name = "MINX,MINY,MAXX,MAXY")]
     pub(crate) bbox_wgs84: Option<String>,
     /// Optional native-CRS bounding box filter (min_x,min_y,max_x,max_y)
-    #[arg(long, value_name = "MINX,MINY,MAXX,MAXY")]
+    #[arg(long, allow_hyphen_values = true, value_name = "MINX,MINY,MAXX,MAXY")]
     pub(crate) bbox_native: Option<String>,
     /// Optional comma-separated ASPRS classification codes to keep (e.g. 2,6)
     #[arg(long)]

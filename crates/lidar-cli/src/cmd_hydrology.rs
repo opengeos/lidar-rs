@@ -7,9 +7,10 @@ use lidar::{
     InMemoryFullPipelineOptions, MergeTreeOptions, RatingCurvesFromDemOptions, RecessionOptions,
     RoutingMode, RunPipelineOptions, SimulateInundationAdvancedOptions, SimulateInundationOptions,
     SpillAttenuationOptions, TiledDelineationOptions, TiledOutputOptions, Topology,
-    animate_inundation, classify_embankment_artifacts, compute_rating_curves_from_dem,
-    connectivity_graph_to_graphml_string, delineate_catchment_hierarchy, delineate_catchments,
-    delineate_depressions, delineate_depressions_merge_tree_in_memory_with_control,
+    animate_inundation, classify_embankment_artifacts, clip_hyetograph,
+    compute_rating_curves_from_dem, connectivity_graph_to_graphml_string,
+    delineate_catchment_hierarchy, delineate_catchments, delineate_depressions,
+    delineate_depressions_merge_tree_in_memory_with_control,
     delineate_depressions_merge_tree_with_dem_in_memory_with_control,
     delineate_depressions_tiled_with_control, delineate_flow_paths, delineate_mounts,
     export_inundation_frames_png, extract_sinks, extract_sinks_in_memory, hyetograph_totals,
@@ -67,7 +68,9 @@ pub(crate) fn run(
                     ensure_no_cli_path_collision(d, cand)?;
                 }
             }
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let sink_arr = load_raster::<f64>(&input, None)?;
+            control.check_cancelled()?;
             let opts = MergeTreeOptions {
                 min_size,
                 min_depth,
@@ -75,10 +78,10 @@ pub(crate) fn run(
                 dem_is_refined,
                 max_rating_curve_points,
             };
-            let control = make_cli_control(verbosity, max_runtime_secs)?;
             let res = match &dem {
                 Some(dem_path) => {
                     let dem_arr = load_raster::<f64>(dem_path, None)?;
+                    control.check_cancelled()?;
                     delineate_depressions_merge_tree_with_dem_in_memory_with_control(
                         &sink_arr, &dem_arr, &opts, &control,
                     )?
@@ -87,6 +90,7 @@ pub(crate) fn run(
                     &sink_arr, &opts, &control,
                 )?,
             };
+            control.check_cancelled()?;
             std::fs::create_dir_all(&out_dir)?;
             for cand in [&id_path, &lvl_path, &csv_path, &nodes_path, &curves_path] {
                 ensure_no_cli_path_collision(&input, cand)?;
@@ -100,22 +104,27 @@ pub(crate) fn run(
                 Some("merge_tree: depression_id"),
                 compress,
             )?;
+            control.check_cancelled()?;
             save_raster(
                 &res.depressions.depression_level,
                 &lvl_path,
                 Some("merge_tree: depression_level"),
                 compress,
             )?;
+            control.check_cancelled()?;
             write_depressions_csv(&res.depressions.depressions, &csv_path)?;
+            control.check_cancelled()?;
             let nodes_json = serde_json::to_string_pretty(&res.nodes)
                 .map_err(|e| lidar::Error::Algorithm(e.to_string()))?;
             std::fs::write(&nodes_path, nodes_json)?;
+            control.check_cancelled()?;
             let wrote_curves = if !res.rating_curves.is_empty() {
                 write_rating_curves_csv(&res.rating_curves, &curves_path)?;
                 Some(curves_path)
             } else {
                 None
             };
+            control.check_cancelled()?;
             if json {
                 print_json(&json!({
                     "out_dir": out_dir,
@@ -336,17 +345,32 @@ pub(crate) fn run(
             let rain_intensity = rain_intensity
                 .or(cfg.rain_intensity)
                 .unwrap_or(DEFAULT_RAIN_INTENSITY_CM_H);
-            let scs_type2_mm = scs_type2_mm.or(cfg.scs_type2_mm);
-            let hyetograph_csv = hyetograph_csv.or(cfg.hyetograph_csv);
-            if scs_type2_mm.is_some() && hyetograph_csv.is_some() {
-                return Err(lidar::Error::InvalidArgument(
-                    "cannot specify both --scs-type2-mm and --hyetograph-csv".into(),
-                ));
-            }
+            let control = make_cli_control(verbosity, max_runtime_secs)?;
+            // Resolve mutually exclusive storm controls (CLI overrides config as one choice;
+            // conflicting combinations within the same source are rejected).
+            let (scs_type2_mm, hyetograph_csv) = match (scs_type2_mm, hyetograph_csv) {
+                (Some(_), Some(_)) => {
+                    return Err(lidar::Error::InvalidArgument(
+                        "cannot specify both --scs-type2-mm and --hyetograph-csv".into(),
+                    ));
+                }
+                (Some(mm), None) => (Some(mm), None),
+                (None, Some(csv)) => (None, Some(csv)),
+                (None, None) => match (cfg.scs_type2_mm, cfg.hyetograph_csv) {
+                    (Some(_), Some(_)) => {
+                        return Err(lidar::Error::InvalidArgument(
+                            "pipeline config cannot specify both `scs_type2_mm` and `hyetograph_csv`"
+                                .into(),
+                        ));
+                    }
+                    other => other,
+                },
+            };
             let custom_hyetograph = hyetograph_csv
                 .as_deref()
                 .map(load_hyetograph_csv)
                 .transpose()?;
+            control.check_cancelled()?;
             let custom_hyetograph_duration = custom_hyetograph
                 .as_ref()
                 .map(|steps| hyetograph_totals(steps, None).0);
@@ -487,7 +511,7 @@ pub(crate) fn run(
                 ));
             }
             let hyetograph = if let Some(steps) = custom_hyetograph {
-                Some(steps)
+                Some(clip_hyetograph(&steps, duration))
             } else {
                 scs_type2_mm
                     .map(|mm| scs_type2_hyetograph(mm, duration, time_step))
@@ -586,6 +610,19 @@ pub(crate) fn run(
                     ensure_no_cli_path_collision(p, cand)?;
                 }
             }
+            let hyetograph_precip_mm = hyetograph
+                .as_ref()
+                .map(|steps| hyetograph_totals(steps, None).1);
+            let cn_precip_mm = scs_type2_mm
+                .or(hyetograph_precip_mm)
+                .unwrap_or(rain_intensity * duration * 10.0);
+            if (cn.is_some() || curve_number.is_some())
+                && (!cn_precip_mm.is_finite() || cn_precip_mm <= 0.0)
+            {
+                return Err(lidar::Error::InvalidArgument(format!(
+                    "Curve Number runoff requires positive total storm precipitation, got {cn_precip_mm} mm"
+                )));
+            }
             if dry_run {
                 if !input.exists() {
                     return Err(lidar::Error::InvalidArgument(format!(
@@ -598,6 +635,19 @@ pub(crate) fn run(
                         "output directory path is an existing file: '{}'",
                         out_dir.display()
                     )));
+                }
+                if let Some(ref hdir) = hazard_dir
+                    && hdir.is_file()
+                {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--hazard-dir path is an existing file: '{}'",
+                        hdir.display()
+                    )));
+                }
+                for i in 0..candidate_outputs.len() {
+                    for j in (i + 1)..candidate_outputs.len() {
+                        ensure_no_cli_path_collision(&candidate_outputs[i], &candidate_outputs[j])?;
+                    }
                 }
                 for (flag, opt_path) in [
                     ("--culverts", culverts.as_ref()),
@@ -696,19 +746,15 @@ pub(crate) fn run(
                 }
                 return Ok(());
             }
-            let hyetograph_precip_mm = hyetograph
-                .as_ref()
-                .map(|steps| hyetograph_totals(steps, Some(duration)).1);
             let _cn_tmp_file;
             let resolved_runoff_coeff = if let Some(cn_path) = curve_number {
                 for cand in &candidate_outputs {
                     ensure_no_cli_path_collision(&cn_path, cand)?;
                 }
-                let precip_mm = scs_type2_mm
-                    .or(hyetograph_precip_mm)
-                    .unwrap_or(rain_intensity * duration * 10.0);
                 let cn_arr = load_raster::<f64>(&cn_path, None)?;
-                let rc_arr = scs_curve_number_runoff(&cn_arr, precip_mm)?;
+                control.check_cancelled()?;
+                let rc_arr = scs_curve_number_runoff(&cn_arr, cn_precip_mm)?;
+                control.check_cancelled()?;
                 let tmp = tempfile::Builder::new()
                     .prefix("lidar-cn-runoff-")
                     .suffix(".tif")
@@ -718,10 +764,8 @@ pub(crate) fn run(
                 _cn_tmp_file = Some(tmp);
                 Some(tmp_path)
             } else if let Some(cn_val) = cn {
-                let precip_mm = scs_type2_mm
-                    .or(hyetograph_precip_mm)
-                    .unwrap_or(rain_intensity * duration * 10.0);
-                let rc_arr = uniform_runoff_coeff_raster_for_cn(&input, cn_val, precip_mm)?;
+                let rc_arr = uniform_runoff_coeff_raster_for_cn(&input, cn_val, cn_precip_mm)?;
+                control.check_cancelled()?;
                 let tmp = tempfile::Builder::new()
                     .prefix("lidar-cn-scalar-")
                     .suffix(".tif")
@@ -764,7 +808,7 @@ pub(crate) fn run(
                 export_graph: !no_graph,
                 ..Default::default()
             };
-            let control = make_cli_control(verbosity, max_runtime_secs)?;
+            control.check_cancelled()?;
             let res = run_pipeline_with_control(&input, &out_dir, &opts, &control)?;
             if json {
                 let mut val = serde_json::to_value(&res)
@@ -1113,6 +1157,26 @@ pub(crate) fn run(
                     50.0
                 }
             });
+            let custom_hyetograph =
+                custom_hyetograph.map(|steps| clip_hyetograph(&steps, duration));
+            if let Some(ref hyeto_path) = hyetograph_csv {
+                for cand in [
+                    out_dir.join("fill_time.tif"),
+                    out_dir.join("inundation_summary.csv"),
+                    out_dir.join("fsm_basins.csv"),
+                ] {
+                    ensure_no_cli_path_collision(hyeto_path, &cand)?;
+                }
+                if let Ok(entries) = std::fs::read_dir(&out_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        if s.starts_with("flood_") && s.ends_with(".tif") {
+                            ensure_no_cli_path_collision(hyeto_path, &entry.path())?;
+                        }
+                    }
+                }
+            }
             let routing_mode: RoutingMode = routing.into();
             let opts = SimulateInundationOptions {
                 min_size,
@@ -1404,8 +1468,9 @@ pub(crate) fn run(
                     ensure_no_cli_path_collision(streams_path, out_path)?;
                 }
             }
-            let dem = load_raster::<f64>(&input, None)?;
             let control = make_cli_control(verbosity, max_runtime_secs)?;
+            let dem = load_raster::<f64>(&input, None)?;
+            control.check_cancelled()?;
             let pipe = run_full_pipeline_in_memory_with_control(
                 &dem,
                 &InMemoryFullPipelineOptions {
@@ -1426,6 +1491,7 @@ pub(crate) fn run(
                 },
                 &control,
             )?;
+            control.check_cancelled()?;
             let graph = pipe.connectivity_graph;
             if let Some(out_path) = output {
                 let fmt = format.unwrap_or_else(|| CliGraphFormat::infer_from_path(&out_path));
@@ -1434,6 +1500,7 @@ pub(crate) fn run(
                     CliGraphFormat::Graphml => write_connectivity_graphml(&graph, &out_path)?,
                     CliGraphFormat::Csv => write_connectivity_graph_edges_csv(&graph, &out_path)?,
                 }
+                control.check_cancelled()?;
                 if json {
                     print_json(&json!({
                         "output": out_path,
@@ -1541,16 +1608,27 @@ pub(crate) fn run(
                 leaves_only: !all_levels,
             };
             let candidates = classify_embankment_artifacts(&sinks.dem_refined, &deps, &opts)?;
+            control.check_cancelled()?;
             let likely_count = candidates.iter().filter(|c| c.is_likely_artifact).count();
             if let Some(ref csv_path) = out_csv {
                 ensure_parent_dir(csv_path)?;
+                ensure_no_cli_path_collision(&input, csv_path)?;
+                if let Some(ref j) = out_json {
+                    ensure_no_cli_path_collision(csv_path, j)?;
+                }
                 write_embankment_artifacts_csv(&candidates, csv_path)?;
+                control.check_cancelled()?;
             }
             if let Some(ref json_path) = out_json {
                 ensure_parent_dir(json_path)?;
+                ensure_no_cli_path_collision(&input, json_path)?;
+                if let Some(ref c) = out_csv {
+                    ensure_no_cli_path_collision(c, json_path)?;
+                }
                 let body = serde_json::to_string_pretty(&candidates)
                     .map_err(|e| lidar::Error::Algorithm(e.to_string()))?;
                 std::fs::write(json_path, body)?;
+                control.check_cancelled()?;
             }
             if json {
                 print_json(&json!({

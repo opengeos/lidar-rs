@@ -144,8 +144,24 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(pipe_dir.join("fsm_hydrograph.csv").exists());
+    // Verify the pipeline applied the custom hyetograph (0.5*(2+8+4+1) cm = 75.0 mm at 2.0 h).
+    let curve_text = std::fs::read_to_string(pipe_dir.join("inundation_curve.csv")).unwrap();
+    let last_line = curve_text.lines().last().unwrap();
+    let cols: Vec<&str> = last_line.split(',').collect();
+    let time_h: f64 = cols[1].parse().unwrap();
+    let cum_rain_mm: f64 = cols[2].parse().unwrap();
+    assert!(
+        (time_h - 2.0).abs() < 1e-3,
+        "expected t=2.0h, got: {last_line}"
+    );
+    assert!(
+        (cum_rain_mm - 75.0).abs() < 1e-3,
+        "expected 75.0 mm cumulative custom rainfall in inundation_curve.csv, got line: {last_line}"
+    );
 
-    // Standalone `simulate-inundation --hyetograph-csv` executes cleanly too.
+    // Standalone `simulate-inundation --hyetograph-csv` applies custom rainfall (dry first 1h -> zero flood at 0.5h vs wet constant rain).
+    let delayed_csv = tmp.path().join("delayed.csv");
+    std::fs::write(&delayed_csv, "dt_h,intensity_cm_h\n1.0,0.0\n1.0,20.0\n").unwrap();
     let sim_dir = tmp.path().join("sim_hyeto");
     let sink_path = test_data_dir().join("sink.tif");
     let cat_path = pipe_dir.join("catchment_hir.tif");
@@ -161,8 +177,10 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
             "0.3",
             "--time-step",
             "0.5",
+            "--rain-intensity",
+            "50.0",
             "--hyetograph-csv",
-            hyeto_csv.to_str().unwrap(),
+            delayed_csv.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -185,6 +203,10 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
         "missing fill_time raster: {}",
         sim_ft.display()
     );
+    // At t=0.5h (within the dry first hour of delayed.csv), inundated_cells must be 0 despite --rain-intensity 50.0.
+    let steps = sim_json["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["inundated_cells"].as_u64(), Some(0));
+    assert!(steps.last().unwrap()["inundated_cells"].as_u64().unwrap() > 0);
 
     // Mutual exclusion with --scs-type2-mm must fail.
     let conflict = Command::new(lidar_bin())

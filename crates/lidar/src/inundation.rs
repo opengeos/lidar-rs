@@ -3618,15 +3618,63 @@ pub fn run_pipeline(
     run_pipeline_with_control(in_dem, out_dir, options, &ExecutionControl::default())
 }
 
-/// Validate [`RunPipelineOptions`] up front (kernel, min_size, breach, simulation step
-/// bounds, Green-Ampt, post-FSM recession, and attenuation options) and return the number of
-/// simulation timesteps.
-pub fn validate_pipeline_options(options: &RunPipelineOptions) -> Result<usize> {
-    if options.kernel_size == 0 || options.kernel_size.is_multiple_of(2) {
+fn validate_custom_hyetograph(custom: &[(f64, f64)]) -> Result<()> {
+    if custom.is_empty() {
+        return Err(Error::InvalidArgument(
+            "custom hyetograph must not be empty".into(),
+        ));
+    }
+    if custom.len() > MAX_SIMULATION_STEPS {
         return Err(Error::InvalidArgument(format!(
-            "kernel_size must be an odd positive integer, got {}",
-            options.kernel_size
+            "custom hyetograph length ({}) exceeds MAX_SIMULATION_STEPS ({MAX_SIMULATION_STEPS})",
+            custom.len()
         )));
+    }
+    for (i, &(dt, intensity)) in custom.iter().enumerate() {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "custom hyetograph step {i} has invalid dt_h={dt} (must be finite and > 0)"
+            )));
+        }
+        if !intensity.is_finite() || intensity < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "custom hyetograph step {i} has invalid intensity_cm_h={intensity} (must be finite and >= 0)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Clip a hyetograph `[(dt_h, intensity_cm_h)]` to at most `max_duration_h` hours.
+///
+/// Preserves the full series unchanged when its total duration is already `<= max_duration_h`.
+pub fn clip_hyetograph(steps: &[(f64, f64)], max_duration_h: f64) -> Vec<(f64, f64)> {
+    if !max_duration_h.is_finite() || max_duration_h <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    let mut elapsed = 0.0;
+    for &(dt, intensity) in steps {
+        if !dt.is_finite() || dt <= 0.0 {
+            continue;
+        }
+        let rem = max_duration_h - elapsed;
+        if rem <= 1e-12 {
+            break;
+        }
+        let eff_dt = dt.min(rem);
+        out.push((eff_dt, intensity));
+        elapsed += eff_dt;
+    }
+    out
+}
+
+/// Validate [`RunPipelineOptions`] up front (kernel, min_size, breach, simulation step
+/// bounds, supplied hyetograph, Green-Ampt, post-FSM recession, and attenuation options) and
+/// return the number of simulation timesteps.
+pub fn validate_pipeline_options(options: &RunPipelineOptions) -> Result<usize> {
+    if options.kernel_size > 1 {
+        crate::filtering::validate_kernel_size(options.kernel_size)?;
     }
     if options.simulation.min_size == 0 {
         return Err(Error::InvalidArgument("min_size must be >= 1".into()));
@@ -3646,6 +3694,9 @@ pub fn validate_pipeline_options(options: &RunPipelineOptions) -> Result<usize> 
                 "breach max_length must be >= 1".into(),
             ));
         }
+    }
+    if let Some(ref hyeto) = options.hyetograph {
+        validate_custom_hyetograph(hyeto)?;
     }
     let num_steps =
         validate_options_with_hyetograph(&options.simulation, options.hyetograph.is_some())?;
@@ -4294,6 +4345,7 @@ pub fn run_pipeline_with_control(
         )?;
     }
 
+    control.check_cancelled()?;
     control.report("complete", 1.0, Some("Pipeline complete".into()));
     Ok(result)
 }
@@ -4624,29 +4676,7 @@ pub fn simulate_inundation_advanced(
     let has_hyeto = options.scs_type2_mm.is_some() || options.hyetograph.is_some();
     let n_steps = validate_options_with_hyetograph(sim_opts, has_hyeto)?;
     let hyetograph = if let Some(ref custom) = options.hyetograph {
-        if custom.is_empty() {
-            return Err(Error::InvalidArgument(
-                "custom hyetograph must not be empty".into(),
-            ));
-        }
-        if custom.len() > MAX_SIMULATION_STEPS {
-            return Err(Error::InvalidArgument(format!(
-                "custom hyetograph length ({}) exceeds MAX_SIMULATION_STEPS ({MAX_SIMULATION_STEPS})",
-                custom.len()
-            )));
-        }
-        for (i, &(dt, intensity)) in custom.iter().enumerate() {
-            if !dt.is_finite() || dt <= 0.0 {
-                return Err(Error::InvalidArgument(format!(
-                    "custom hyetograph step {i} has invalid dt_h={dt} (must be finite and > 0)"
-                )));
-            }
-            if !intensity.is_finite() || intensity < 0.0 {
-                return Err(Error::InvalidArgument(format!(
-                    "custom hyetograph step {i} has invalid intensity_cm_h={intensity} (must be finite and >= 0)"
-                )));
-            }
-        }
+        validate_custom_hyetograph(custom)?;
         Some(custom.clone())
     } else {
         options
