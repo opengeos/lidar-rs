@@ -281,73 +281,64 @@ pub(crate) fn run(
                 println!("Generated {cols}x{rows} CHM at {}", output.display());
             }
         }
+        #[cfg(feature = "download")]
         Commands::StreamLidar(args) => {
-            #[cfg(feature = "download")]
-            {
-                let StreamLidarArgs {
-                    source_url,
-                    output,
-                    bbox_wgs84,
-                    bbox_native,
-                    classifications,
-                    return_kinds,
-                    max_level,
-                    resolution,
-                    max_points,
-                    json,
-                } = *args;
-                let bounds_wgs84 = bbox_wgs84
-                    .as_deref()
-                    .map(|s| {
-                        let [a, b, c, d] = parse_bbox4(s, "--bbox-wgs84")?;
-                        lidar::Bbox::new(a, b, c, d)
-                    })
-                    .transpose()?;
-                let bounds_native = bbox_native
-                    .as_deref()
-                    .map(|s| parse_bbox4(s, "--bbox-native"))
-                    .transpose()?;
-                let cls_list = classifications
-                    .as_deref()
-                    .map(parse_u8_list)
-                    .transpose()?
-                    .unwrap_or_default();
-                let rk_list = return_kinds
-                    .as_deref()
-                    .map(parse_return_kinds)
-                    .transpose()?
-                    .unwrap_or_default();
-                let opts = lidar::EptStreamOptions {
-                    source_url: source_url.clone(),
-                    bounds_wgs84,
-                    bounds_native,
-                    classifications: cls_list,
-                    return_kinds: rk_list,
-                    max_level,
-                    resolution,
-                    max_points,
-                };
-                ensure_parent_dir(&output)?;
-                let num_points = lidar::stream_remote_pointcloud_to_file(&opts, &output)?;
-                if json {
-                    print_json(&json!({
-                        "source_url": source_url,
-                        "output": output,
-                        "num_points": num_points,
-                    }))?;
-                } else if !verbosity.is_quiet() {
-                    println!(
-                        "Streamed {num_points} point(s) from {source_url} to {}",
-                        output.display()
-                    );
-                }
-            }
-            #[cfg(not(feature = "download"))]
-            {
-                let _ = args;
-                return Err(lidar::Error::InvalidArgument(
-                    "stream-lidar requires building lidar-cli with the `download` feature".into(),
-                ));
+            let StreamLidarArgs {
+                source_url,
+                output,
+                bbox_wgs84,
+                bbox_native,
+                classifications,
+                return_kinds,
+                max_level,
+                resolution,
+                max_points,
+                json,
+            } = *args;
+            let bounds_wgs84 = bbox_wgs84
+                .as_deref()
+                .map(|s| {
+                    let [a, b, c, d] = parse_bbox4(s, "--bbox-wgs84")?;
+                    lidar::Bbox::new(a, b, c, d)
+                })
+                .transpose()?;
+            let bounds_native = bbox_native
+                .as_deref()
+                .map(|s| parse_bbox4(s, "--bbox-native"))
+                .transpose()?;
+            let cls_list = classifications
+                .as_deref()
+                .map(parse_u8_list)
+                .transpose()?
+                .unwrap_or_default();
+            let rk_list = return_kinds
+                .as_deref()
+                .map(parse_return_kinds)
+                .transpose()?
+                .unwrap_or_default();
+            let opts = lidar::EptStreamOptions {
+                source_url: source_url.clone(),
+                bounds_wgs84,
+                bounds_native,
+                classifications: cls_list,
+                return_kinds: rk_list,
+                max_level,
+                resolution,
+                max_points,
+            };
+            ensure_parent_dir(&output)?;
+            let num_points = lidar::stream_remote_pointcloud_to_file(&opts, &output)?;
+            if json {
+                print_json(&json!({
+                    "source_url": source_url,
+                    "output": output,
+                    "num_points": num_points,
+                }))?;
+            } else if !verbosity.is_quiet() {
+                println!(
+                    "Streamed {num_points} point(s) from {source_url} to {}",
+                    output.display()
+                );
             }
         }
         _ => unreachable!("dispatched to wrong command module"),

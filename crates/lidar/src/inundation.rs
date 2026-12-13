@@ -5393,7 +5393,7 @@ mod tests {
         let dummy = tmp.path().join("missing.tif");
         let base_sim = SimulateInundationOptions::default();
 
-        // Empty custom hyetograph rejected before I/O.
+        // Empty custom hyetograph rejected with InvalidArgument before I/O.
         let err = simulate_inundation_advanced(
             &dummy,
             &dummy,
@@ -5404,10 +5404,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(err.is_err());
+        assert!(
+            matches!(err, Err(Error::InvalidArgument(ref m)) if m.contains("must not be empty")),
+            "expected InvalidArgument(must not be empty), got: {err:?}"
+        );
 
-        // Non-positive dt or negative intensity rejected before I/O.
-        for bad in [vec![(0.0, 2.0)], vec![(1.0, -1.0)], vec![(f64::NAN, 2.0)]] {
+        // Non-positive dt or negative intensity rejected with InvalidArgument before I/O.
+        for (bad, expected) in [
+            (vec![(0.0, 2.0)], "invalid dt_h"),
+            (vec![(1.0, -1.0)], "invalid intensity_cm_h"),
+            (vec![(f64::NAN, 2.0)], "invalid dt_h"),
+        ] {
             let err = simulate_inundation_advanced(
                 &dummy,
                 &dummy,
@@ -5418,10 +5425,13 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert!(err.is_err());
+            assert!(
+                matches!(err, Err(Error::InvalidArgument(ref m)) if m.contains(expected)),
+                "expected InvalidArgument({expected}), got: {err:?}"
+            );
         }
 
-        // Excess length > MAX_SIMULATION_STEPS rejected before I/O.
+        // Excess length > MAX_SIMULATION_STEPS rejected with InvalidArgument before I/O.
         let too_long = vec![(0.01, 1.0); MAX_SIMULATION_STEPS + 1];
         let err = simulate_inundation_advanced(
             &dummy,
@@ -5433,6 +5443,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(err.is_err());
+        assert!(
+            matches!(err, Err(Error::InvalidArgument(ref m)) if m.contains("MAX_SIMULATION_STEPS")),
+            "expected InvalidArgument(MAX_SIMULATION_STEPS), got: {err:?}"
+        );
     }
 }

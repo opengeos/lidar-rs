@@ -222,6 +222,11 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
             !bad_timeout.status.success(),
             "expected --max-runtime-secs {bad} to fail cleanly"
         );
+        let stderr = String::from_utf8_lossy(&bad_timeout.stderr);
+        assert!(
+            stderr.contains("--max-runtime-secs") && !stderr.contains("panicked at"),
+            "expected clean --max-runtime-secs diagnostic without panic, got: {stderr}"
+        );
     }
 
     // A >50h custom hyetograph derives its full duration automatically instead of truncating to 50h.
@@ -248,8 +253,9 @@ fn pipeline_and_simulate_inundation_accept_custom_hyetograph_csv() {
     assert_eq!(long_plan["duration_h"].as_f64(), Some(60.0));
 }
 
+#[cfg(feature = "download")]
 #[test]
-fn stream_lidar_cli_rejects_unsafe_url_or_missing_feature() {
+fn stream_lidar_cli_rejects_unsafe_url() {
     let tmp = tempfile::tempdir().unwrap();
     let out_laz = tmp.path().join("out.laz");
     let out = Command::new(lidar_bin())
@@ -264,8 +270,8 @@ fn stream_lidar_cli_rejects_unsafe_url_or_missing_feature() {
     assert!(!out_laz.exists());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("https://") || stderr.contains("download"),
-        "expected https:// or download-feature diagnostic, got: {stderr}"
+        stderr.contains("https://"),
+        "expected https:// diagnostic, got: {stderr}"
     );
 }
 
@@ -341,6 +347,11 @@ fn mcp_populates_structured_content_and_honors_tool_timeout() {
         assert!(
             !bad_mcp.status.success(),
             "expected mcp --tool-timeout-secs {bad} to fail cleanly"
+        );
+        let stderr = String::from_utf8_lossy(&bad_mcp.stderr);
+        assert!(
+            stderr.contains("--tool-timeout-secs") && !stderr.contains("panicked at"),
+            "expected clean --tool-timeout-secs diagnostic without panic, got: {stderr}"
         );
     }
 }

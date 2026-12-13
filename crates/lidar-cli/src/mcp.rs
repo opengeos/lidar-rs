@@ -168,6 +168,9 @@ impl Server {
     }
 
     /// Sets an optional per-tool execution timeout.
+    ///
+    /// When a tool exceeds `timeout`, its direct child subprocess is killed and reaped (matching
+    /// the cancellation branch, grandchildren spawned by a wrapper launcher are not killed).
     pub fn with_tool_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.tool_timeout = timeout;
         self
@@ -1059,6 +1062,8 @@ fn run_child(
             && started.elapsed() >= limit
         {
             drop(guard);
+            // Same limitation as cancellation above: only the direct child is killed/reaped, so
+            // do not join reader threads in case a wrapper launcher left a grandchild open.
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("lidar {name} timed out after {:.1}s", limit.as_secs_f64()),

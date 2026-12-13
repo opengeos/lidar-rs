@@ -1047,6 +1047,7 @@ pub(crate) struct ClassifyArtifactsArgs {
     pub(crate) json: bool,
 }
 
+#[cfg(feature = "download")]
 #[derive(Args)]
 pub(crate) struct StreamLidarArgs {
     /// Remote public HTTPS COPC (.copc.laz) or Entwine Point Tile (ept.json) URL
@@ -1817,6 +1818,7 @@ pub(crate) enum Commands {
     /// Classify depressions as likely road/embankment artifacts vs natural sinks
     ClassifyArtifacts(Box<ClassifyArtifactsArgs>),
     /// Stream an Area of Interest from a remote HTTPS COPC or EPT point cloud to a local file
+    #[cfg(feature = "download")]
     StreamLidar(Box<StreamLidarArgs>),
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
@@ -1829,7 +1831,7 @@ pub(crate) enum Commands {
         /// Cooperative guardrail restricting MCP tool path arguments to the given directory before invocation (repeatable; pair with OS sandboxing for kernel-level isolation)
         #[arg(long = "allow-dir", value_name = "DIR")]
         allow_dir: Vec<PathBuf>,
-        /// Optional per-tool execution timeout in seconds (kills and reaps timed-out tool subprocesses)
+        /// Optional per-tool execution timeout in seconds (kills and reaps the direct tool subprocess; grandchildren of wrapper launchers are not killed)
         #[arg(long = "tool-timeout-secs", value_name = "SECONDS")]
         tool_timeout_secs: Option<f64>,
     },
@@ -1876,8 +1878,9 @@ fn dispatch(
         | Commands::ClassifyGround { .. }
         | Commands::LidarToDsm(..)
         | Commands::LidarToDtm(..)
-        | Commands::LidarToChm(..)
-        | Commands::StreamLidar(..)) => cmd_pointcloud::run(cmd, verbosity, max_runtime_secs)?,
+        | Commands::LidarToChm(..)) => cmd_pointcloud::run(cmd, verbosity, max_runtime_secs)?,
+        #[cfg(feature = "download")]
+        cmd @ Commands::StreamLidar(..) => cmd_pointcloud::run(cmd, verbosity, max_runtime_secs)?,
         cmd @ (Commands::MergeTree { .. }
         | Commands::ExtractSinks { .. }
         | Commands::DelineateDepressions { .. }
