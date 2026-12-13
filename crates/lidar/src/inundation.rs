@@ -187,6 +187,15 @@ pub(crate) fn validate_options_with_hyetograph(
     Ok(n_steps_f as usize)
 }
 
+/// Validate simulation options (min_depth, non-zero interval, rain intensity, duration,
+/// time step, and `1..=MAX_SIMULATION_STEPS` step count) and return the number of steps.
+pub fn validate_simulation_options(
+    opts: &SimulateInundationOptions,
+    has_hyetograph: bool,
+) -> Result<usize> {
+    validate_options_with_hyetograph(opts, has_hyetograph)
+}
+
 struct RegionFillTask {
     bbox: (usize, usize, usize, usize),
     roi_elev: Vec<f64>,
@@ -4518,6 +4527,8 @@ pub fn simulate_inundation(
 
 /// Compute the total storm duration (hours) and total precipitation (mm) of a hyetograph
 /// `[(dt_h, intensity_cm_h)]`, optionally clipped to `max_duration_h`.
+///
+/// Non-finite or negative `max_duration_h` values are treated as uncapped.
 pub fn hyetograph_totals(steps: &[(f64, f64)], max_duration_h: Option<f64>) -> (f64, f64) {
     let mut elapsed_h = 0.0;
     let mut precip_mm = 0.0;
@@ -5364,5 +5375,64 @@ mod tests {
         assert!(scs_curve_number_runoff_scalar(0.0, 100.0, 0.2).is_err());
         assert!(scs_curve_number_runoff_scalar(101.0, 100.0, 0.2).is_err());
         assert!(scs_curve_number_runoff_with_ia(&cn, 100.0, -0.1).is_err());
+    }
+
+    #[test]
+    fn hyetograph_totals_and_advanced_custom_hyetograph_validation() {
+        let steps = [(1.0, 2.0), (2.0, 5.0), (3.0, 1.0)];
+        let (dur, mm) = hyetograph_totals(&steps, None);
+        assert!((dur - 6.0).abs() < 1e-12);
+        assert!((mm - (20.0 + 100.0 + 30.0)).abs() < 1e-12);
+
+        // Clipping mid-step at 2.0 h integrates step 1 (20 mm) + half of step 2 (50 mm).
+        let (cdur, cmm) = hyetograph_totals(&steps, Some(2.0));
+        assert!((cdur - 2.0).abs() < 1e-12);
+        assert!((cmm - 70.0).abs() < 1e-12);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy = tmp.path().join("missing.tif");
+        let base_sim = SimulateInundationOptions::default();
+
+        // Empty custom hyetograph rejected before I/O.
+        let err = simulate_inundation_advanced(
+            &dummy,
+            &dummy,
+            tmp.path(),
+            &SimulateInundationAdvancedOptions {
+                simulation: base_sim.clone(),
+                hyetograph: Some(vec![]),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
+
+        // Non-positive dt or negative intensity rejected before I/O.
+        for bad in [vec![(0.0, 2.0)], vec![(1.0, -1.0)], vec![(f64::NAN, 2.0)]] {
+            let err = simulate_inundation_advanced(
+                &dummy,
+                &dummy,
+                tmp.path(),
+                &SimulateInundationAdvancedOptions {
+                    simulation: base_sim.clone(),
+                    hyetograph: Some(bad),
+                    ..Default::default()
+                },
+            );
+            assert!(err.is_err());
+        }
+
+        // Excess length > MAX_SIMULATION_STEPS rejected before I/O.
+        let too_long = vec![(0.01, 1.0); MAX_SIMULATION_STEPS + 1];
+        let err = simulate_inundation_advanced(
+            &dummy,
+            &dummy,
+            tmp.path(),
+            &SimulateInundationAdvancedOptions {
+                simulation: base_sim,
+                hyetograph: Some(too_long),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
     }
 }

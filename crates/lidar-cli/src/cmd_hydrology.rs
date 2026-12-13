@@ -17,9 +17,9 @@ use lidar::{
     run_full_pipeline_in_memory_with_control, run_pipeline_with_control, save_raster,
     scs_curve_number_runoff, scs_curve_number_runoff_scalar, scs_curve_number_runoff_with_ia,
     scs_type2_hyetograph, simulate_inundation, simulate_inundation_advanced,
-    uniform_runoff_coeff_raster_for_cn, write_connectivity_graph_edges_csv,
-    write_connectivity_graph_json, write_connectivity_graphml, write_depressions_csv,
-    write_embankment_artifacts_csv, write_rating_curves_csv,
+    uniform_runoff_coeff_raster_for_cn, validate_simulation_options,
+    write_connectivity_graph_edges_csv, write_connectivity_graph_json, write_connectivity_graphml,
+    write_depressions_csv, write_embankment_artifacts_csv, write_rating_curves_csv,
 };
 use richdem::DemNum;
 use serde_json::json;
@@ -626,31 +626,16 @@ pub(crate) fn run(
                         "--min-size must be >= 1".into(),
                     ));
                 }
-                if !min_depth.is_finite() || min_depth < 0.0 {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--min-depth must be finite and >= 0, got {min_depth}"
-                    )));
-                }
-                if !interval.is_finite() || interval <= 0.0 {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--interval must be finite and > 0, got {interval}"
-                    )));
-                }
-                if hyetograph.is_none() && (!rain_intensity.is_finite() || rain_intensity <= 0.0) {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--rain-intensity must be finite and > 0, got {rain_intensity}"
-                    )));
-                }
-                if !duration.is_finite() || duration <= 0.0 {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--duration must be finite and > 0, got {duration}"
-                    )));
-                }
-                if !time_step.is_finite() || time_step <= 0.0 {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--time-step must be finite and > 0, got {time_step}"
-                    )));
-                }
+                let dry_sim_opts = SimulateInundationOptions {
+                    min_size,
+                    min_depth,
+                    interval,
+                    rain_intensity_cm_h: rain_intensity,
+                    rain_duration_h: duration,
+                    time_step_h: time_step,
+                    compress,
+                };
+                validate_simulation_options(&dry_sim_opts, hyetograph.is_some())?;
                 if let Some(cn_val) = cn
                     && (!cn_val.is_finite() || cn_val <= 0.0 || cn_val > 100.0)
                 {

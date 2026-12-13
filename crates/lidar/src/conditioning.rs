@@ -1997,6 +1997,11 @@ fn compute_point_set_linearity(pts: &[(f64, f64)]) -> f64 {
 }
 
 /// Write classified embankment artifact candidates to a CSV file.
+///
+/// Exports the 10 primary summary columns (`dep_id`, `level`, `area_m2`, `max_depth`,
+/// `elongatedness`, `barrier_width_m`, `barrier_height_ratio`, `rim_linearity`,
+/// `artifact_score`, `is_likely_artifact`); full shape metrics including `circularity`
+/// and `compactness` are available via JSON serialization of [`EmbankmentArtifactCandidate`].
 pub fn write_embankment_artifacts_csv<P: AsRef<Path>>(
     candidates: &[EmbankmentArtifactCandidate],
     path: P,
