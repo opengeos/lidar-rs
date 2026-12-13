@@ -38,6 +38,18 @@ jobs:
       - name: Test (all features)
         run: cargo test --workspace --all-features
 
+  msrv:
+    name: MSRV (1.90)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: "1.90.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check workspace against MSRV
+        run: cargo check --locked --workspace --all-targets
+
   python:
     name: Python bindings (${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -141,16 +153,11 @@ jobs:
           node --check docs/javascripts/playground.js
           node --check docs/javascripts/playground-worker.js
           npx --yes --package=typescript@5 tsc --noEmit --strict --lib es2022,dom js/lidar_js.d.ts js/lidar_js_direct.d.ts
-      - name: Build and test Node.js WASM bundle
+      - name: Build all WASM bundles and test Node.js bundle
         working-directory: js
         run: |
-          wasm-pack build --target nodejs --release --out-dir pkg-node -- --locked
-          node test.mjs
-      - name: Build browser and bundler WASM bundles
-        working-directory: js
-        run: |
-          wasm-pack build --target web --release --out-dir pkg -- --locked
-          wasm-pack build --target bundler --release --out-dir pkg-bundler -- --locked
+          npm run build
+          npm test
 
   audit:
     name: Security audit (cargo audit)
