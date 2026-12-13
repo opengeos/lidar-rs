@@ -276,7 +276,7 @@ fn stream_lidar_cli_rejects_unsafe_url() {
 }
 
 #[test]
-fn mcp_populates_structured_content_and_honors_tool_timeout() {
+fn mcp_populates_structured_content_and_validates_tool_timeout() {
     use std::io::{BufRead, BufReader};
 
     let dem = test_data_dir().join("dem.tif");

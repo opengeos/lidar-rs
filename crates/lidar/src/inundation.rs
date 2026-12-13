@@ -3618,23 +3618,35 @@ pub fn run_pipeline(
     run_pipeline_with_control(in_dem, out_dir, options, &ExecutionControl::default())
 }
 
-/// Runs [`run_pipeline`] with progress reporting and cooperative cancellation via
-/// [`ExecutionControl`].
-///
-/// Reports progress across each pipeline stage (`load`, `filter`, `condition`,
-/// `extract_sinks`, `delineate`, `catchments`, `inundation`, `save_outputs`, `complete`)
-/// and checks `control.check_cancelled()` between stages so cancellation aborts cleanly
-/// with [`Error::Cancelled`].
-pub fn run_pipeline_with_control(
-    in_dem: impl AsRef<Path>,
-    out_dir: impl AsRef<Path>,
-    options: &RunPipelineOptions,
-    control: &ExecutionControl,
-) -> Result<RunPipelineResult> {
-    control.check_cancelled()?;
-    let in_dem = in_dem.as_ref();
-    let out_dir = out_dir.as_ref();
-
+/// Validate [`RunPipelineOptions`] up front (kernel, min_size, breach, simulation step
+/// bounds, Green-Ampt, post-FSM recession, and attenuation options) and return the number of
+/// simulation timesteps.
+pub fn validate_pipeline_options(options: &RunPipelineOptions) -> Result<usize> {
+    if options.kernel_size == 0 || options.kernel_size.is_multiple_of(2) {
+        return Err(Error::InvalidArgument(format!(
+            "kernel_size must be an odd positive integer, got {}",
+            options.kernel_size
+        )));
+    }
+    if options.simulation.min_size == 0 {
+        return Err(Error::InvalidArgument("min_size must be >= 1".into()));
+    }
+    if let Some(ref b) = options.breach {
+        if let Some(md) = b.max_depth
+            && (!md.is_finite() || md <= 0.0)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "breach max_depth must be finite and > 0, got {md}"
+            )));
+        }
+        if let Some(ml) = b.max_length
+            && ml == 0
+        {
+            return Err(Error::InvalidArgument(
+                "breach max_length must be >= 1".into(),
+            ));
+        }
+    }
     let num_steps =
         validate_options_with_hyetograph(&options.simulation, options.hyetograph.is_some())?;
     if let Some(ga) = options.green_ampt {
@@ -3686,6 +3698,27 @@ pub fn run_pipeline_with_control(
         };
         crate::fsm::validate_attenuation_options(att, Some(storm_dur_h))?;
     }
+    Ok(num_steps)
+}
+
+/// Runs [`run_pipeline`] with progress reporting and cooperative cancellation via
+/// [`ExecutionControl`].
+///
+/// Reports progress across each pipeline stage (`load`, `filter`, `condition`,
+/// `extract_sinks`, `delineate`, `catchments`, `inundation`, `save_outputs`, `complete`)
+/// and checks `control.check_cancelled()` between stages so cancellation aborts cleanly
+/// with [`Error::Cancelled`].
+pub fn run_pipeline_with_control(
+    in_dem: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    options: &RunPipelineOptions,
+    control: &ExecutionControl,
+) -> Result<RunPipelineResult> {
+    control.check_cancelled()?;
+    let in_dem = in_dem.as_ref();
+    let out_dir = out_dir.as_ref();
+
+    let num_steps = validate_pipeline_options(options)?;
     let sim_opts = &options.simulation;
 
     // Guard against output paths resolving to the input DEM before writing anything.

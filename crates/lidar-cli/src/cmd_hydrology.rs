@@ -17,7 +17,7 @@ use lidar::{
     run_full_pipeline_in_memory_with_control, run_pipeline_with_control, save_raster,
     scs_curve_number_runoff, scs_curve_number_runoff_scalar, scs_curve_number_runoff_with_ia,
     scs_type2_hyetograph, simulate_inundation, simulate_inundation_advanced,
-    uniform_runoff_coeff_raster_for_cn, validate_simulation_options,
+    uniform_runoff_coeff_raster_for_cn, validate_pipeline_options,
     write_connectivity_graph_edges_csv, write_connectivity_graph_json, write_connectivity_graphml,
     write_depressions_csv, write_embankment_artifacts_csv, write_rating_curves_csv,
 };
@@ -616,26 +616,6 @@ pub(crate) fn run(
                         )));
                     }
                 }
-                if kernel == 0 || kernel.is_multiple_of(2) {
-                    return Err(lidar::Error::InvalidArgument(format!(
-                        "--kernel must be an odd positive integer, got {kernel}"
-                    )));
-                }
-                if min_size == 0 {
-                    return Err(lidar::Error::InvalidArgument(
-                        "--min-size must be >= 1".into(),
-                    ));
-                }
-                let dry_sim_opts = SimulateInundationOptions {
-                    min_size,
-                    min_depth,
-                    interval,
-                    rain_intensity_cm_h: rain_intensity,
-                    rain_duration_h: duration,
-                    time_step_h: time_step,
-                    compress,
-                };
-                validate_simulation_options(&dry_sim_opts, hyetograph.is_some())?;
                 if let Some(cn_val) = cn
                     && (!cn_val.is_finite() || cn_val <= 0.0 || cn_val > 100.0)
                 {
@@ -643,62 +623,37 @@ pub(crate) fn run(
                         "--cn must be finite and in (0, 100], got {cn_val}"
                     )));
                 }
-                if let Some(ref b) = breach {
-                    if let Some(md) = b.max_depth
-                        && (!md.is_finite() || md <= 0.0)
-                    {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--breach-max-depth must be finite and > 0, got {md}"
-                        )));
-                    }
-                    if let Some(ml) = b.max_length
-                        && ml == 0
-                    {
-                        return Err(lidar::Error::InvalidArgument(
-                            "--breach-max-length must be >= 1".into(),
-                        ));
-                    }
-                }
-                if let Some(ref rec) = fsm_recession {
-                    if !rec.et_cm_h.is_finite() || rec.et_cm_h < 0.0 {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--recession-et-cm-h must be finite and >= 0, got {}",
-                            rec.et_cm_h
-                        )));
-                    }
-                    if !rec.seepage_cm_h.is_finite() || rec.seepage_cm_h < 0.0 {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--recession-seepage-cm-h must be finite and >= 0, got {}",
-                            rec.seepage_cm_h
-                        )));
-                    }
-                    if !rec.max_recession_h.is_finite() || rec.max_recession_h <= 0.0 {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--recession-max-h must be finite and > 0, got {}",
-                            rec.max_recession_h
-                        )));
-                    }
-                }
-                if let Some(ref att) = fsm_attenuation {
-                    if !att.mean_travel_time_h.is_finite() || att.mean_travel_time_h < 0.0 {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--attenuate-travel-time-h must be finite and >= 0, got {}",
-                            att.mean_travel_time_h
-                        )));
-                    }
-                    if !att.dt_h.is_finite() || att.dt_h <= 0.0 {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--attenuate-dt-h must be finite and > 0, got {}",
-                            att.dt_h
-                        )));
-                    }
-                    if att.num_reservoirs == 0 || att.num_reservoirs > 64 {
-                        return Err(lidar::Error::InvalidArgument(format!(
-                            "--attenuate-reservoirs must be between 1 and 64, got {}",
-                            att.num_reservoirs
-                        )));
-                    }
-                }
+                let dry_opts = RunPipelineOptions {
+                    kernel_size: kernel,
+                    breach,
+                    culverts_vector: culverts,
+                    delineation_method: delineation_method.into(),
+                    simulation: SimulateInundationOptions {
+                        min_size,
+                        min_depth,
+                        interval,
+                        rain_intensity_cm_h: rain_intensity,
+                        rain_duration_h: duration,
+                        time_step_h: time_step,
+                        compress,
+                    },
+                    routing: routing_mode,
+                    runoff_coeff_path: runoff_coeff,
+                    infiltration_path: infiltration,
+                    antecedent_depth_path: antecedent_depth,
+                    hyetograph: hyetograph.clone(),
+                    green_ampt,
+                    fsm_hazard_dir: hazard_dir,
+                    fsm_recession,
+                    fsm_attenuation,
+                    stream_vector: streams,
+                    use_f32,
+                    save_rasters: !no_rasters,
+                    export_vectors: !no_vectors,
+                    export_graph: !no_graph,
+                    ..Default::default()
+                };
+                validate_pipeline_options(&dry_opts)?;
                 let delin_str = match delineation_method {
                     CliDelineationMethod::LevelSet => "level-set",
                     CliDelineationMethod::MergeTree => "merge-tree",

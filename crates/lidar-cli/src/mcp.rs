@@ -22,7 +22,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -1071,15 +1071,30 @@ fn run_child(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let joined = |h: JoinHandle<BoundedOutput>| h.join().unwrap_or_default();
-    Ok(Some((status, joined(stdout), joined(stderr))))
+    let collect = |rx: Receiver<BoundedOutput>| -> std::io::Result<BoundedOutput> {
+        if let Some(limit) = tool_timeout {
+            let rem = limit.saturating_sub(started.elapsed());
+            match rx.recv_timeout(rem) {
+                Ok(out) => Ok(out),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("lidar {name} timed out after {:.1}s", limit.as_secs_f64()),
+                )),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(BoundedOutput::default()),
+            }
+        } else {
+            Ok(rx.recv().unwrap_or_default())
+        }
+    };
+    Ok(Some((status, collect(stdout)?, collect(stderr)?)))
 }
 
 fn read_stderr_with_progress(
     mut r: impl Read + Send + 'static,
     token: Value,
     send: Sender<String>,
-) -> std::io::Result<JoinHandle<BoundedOutput>> {
+) -> std::io::Result<Receiver<BoundedOutput>> {
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         // Bound per-line buffering so a child writing a huge newline-free stderr stream
         // cannot grow memory without limit (matching `read_bounded`).
@@ -1176,11 +1191,13 @@ fn read_stderr_with_progress(
         if !line.is_empty() {
             flush_line(&mut line, &mut line_overflowed, &mut kept, &mut total);
         }
-        (kept, total)
-    })
+        let _ = tx.send((kept, total));
+    })?;
+    Ok(rx)
 }
 
-fn read_bounded(mut r: impl Read + Send + 'static) -> std::io::Result<JoinHandle<BoundedOutput>> {
+fn read_bounded(mut r: impl Read + Send + 'static) -> std::io::Result<Receiver<BoundedOutput>> {
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         let (mut kept, mut total, mut buf) = (Vec::new(), 0usize, [0u8; 8192]);
         loop {
@@ -1194,8 +1211,9 @@ fn read_bounded(mut r: impl Read + Send + 'static) -> std::io::Result<JoinHandle
             kept.extend_from_slice(&buf[..n.min(room)]);
             total += n;
         }
-        (kept, total)
-    })
+        let _ = tx.send((kept, total));
+    })?;
+    Ok(rx)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2260,7 +2278,7 @@ mod tests {
             tx,
         )
         .unwrap();
-        let (kept, _total) = handle.join().unwrap();
+        let (kept, _total) = handle.recv().unwrap();
         let kept_str = String::from_utf8(kept).unwrap();
         assert_eq!(kept_str, "normal warning line\n");
 
