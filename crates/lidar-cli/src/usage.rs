@@ -58,16 +58,19 @@ fn exposed(command: &Command) -> bool {
     !matches!(command.get_name(), "mcp" | "help" | "completions")
 }
 
-/// All top-level commands served by both `--json-usage` and MCP `tools/list`.
+/// All top-level commands served by both `--json-usage` and MCP `tools/list`, cached once.
 pub(crate) fn commands() -> impl Iterator<Item = Command> {
-    with_clap_stack(|| {
-        root()
-            .get_subcommands()
-            .filter(|c| exposed(c))
-            .cloned()
-            .collect::<Vec<_>>()
-    })
-    .into_iter()
+    static COMMANDS: OnceLock<Vec<Command>> = OnceLock::new();
+    COMMANDS
+        .get_or_init(|| {
+            root()
+                .get_subcommands()
+                .filter(|c| exposed(c))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .iter()
+        .cloned()
 }
 
 /// Cached list of exposed command names for fast, stack-safe validation in MCP `tools/call`.

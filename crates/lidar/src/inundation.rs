@@ -38,10 +38,11 @@ use crate::filling::{InMemorySinks, extract_sinks_in_memory};
 use crate::filtering::median_filter;
 use crate::fsm::{
     FsmBasinSummary, FsmForcing, FsmHazardRasters, FsmHydrographPoint, FsmMassBalance,
-    OutletSearchScratch, RecessionOptions, RecessionResult, RoutingMode,
-    compute_fsm_hazard_rasters, simulate_fill_spill_merge_in_memory,
+    OutletSearchScratch, RecessionOptions, RecessionResult, RoutingMode, SpillAttenuationOptions,
+    attenuate_fsm_hydrograph_with_options, compute_fsm_hazard_rasters,
+    simulate_fill_spill_merge_in_memory,
     simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree, simulate_post_storm_recession,
-    write_fsm_basins_csv, write_fsm_hydrograph_csv,
+    write_fsm_basins_csv, write_fsm_hazard_rasters, write_fsm_hydrograph_csv,
 };
 #[cfg(feature = "serde")]
 use crate::graph::write_connectivity_graph_json;
@@ -3486,6 +3487,18 @@ pub struct RunPipelineOptions {
     /// Fill-Spill-Merge routing (`None` by default).
     #[cfg_attr(feature = "serde", serde(default))]
     pub green_ampt: Option<GreenAmptParams>,
+    /// Optional output directory for FSM hazard rasters (`max_depth.tif`, `wse.tif`,
+    /// `duration_h.tif`). Requires `routing == RoutingMode::FillSpillMerge`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_hazard_dir: Option<PathBuf>,
+    /// Optional post-storm ET + seepage recession options (writes `fsm_recession_drain_time.tif`
+    /// and `fsm_recession_curve.csv` into `out_dir`). Requires `routing == RoutingMode::FillSpillMerge`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_recession: Option<RecessionOptions>,
+    /// Optional Nash-cascade hydrograph attenuation options (writes
+    /// `fsm_hydrograph_attenuated.csv` into `out_dir`). Requires `routing == RoutingMode::FillSpillMerge`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_attenuation: Option<SpillAttenuationOptions>,
     /// Optional stream/ditch polyline vector path for computing spill-to-stream distances.
     pub stream_vector: Option<PathBuf>,
     /// Load source DEM as `f32` before widening to reduce peak I/O memory (default `false`).
@@ -3520,6 +3533,9 @@ impl Default for RunPipelineOptions {
             antecedent_depth_path: None,
             hyetograph: None,
             green_ampt: None,
+            fsm_hazard_dir: None,
+            fsm_recession: None,
+            fsm_attenuation: None,
             stream_vector: None,
             use_f32: false,
             save_rasters: true,
@@ -3562,6 +3578,24 @@ pub struct RunPipelineResult {
     /// Watershed-scale mass balance summary when `routing == RoutingMode::FillSpillMerge`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub fsm_mass_balance: Option<FsmMassBalance>,
+    /// Path to `max_depth.tif` when `fsm_hazard_dir` is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_hazard_max_depth_tif: Option<PathBuf>,
+    /// Path to `wse.tif` when `fsm_hazard_dir` is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_hazard_wse_tif: Option<PathBuf>,
+    /// Path to `duration_h.tif` when `fsm_hazard_dir` is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_hazard_duration_tif: Option<PathBuf>,
+    /// Path to `fsm_recession_drain_time.tif` when `fsm_recession` is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_recession_drain_time_tif: Option<PathBuf>,
+    /// Path to `fsm_recession_curve.csv` when `fsm_recession` is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_recession_curve_csv: Option<PathBuf>,
+    /// Path to `fsm_hydrograph_attenuated.csv` when `fsm_attenuation` is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fsm_hydrograph_attenuated_csv: Option<PathBuf>,
 }
 
 /// Runs the complete `lidar-rs` workflow end to end in memory from a single DEM file
@@ -3602,6 +3636,47 @@ pub fn run_pipeline_with_control(
             ));
         }
     }
+    let has_post_fsm = options.fsm_hazard_dir.is_some()
+        || options.fsm_recession.is_some()
+        || options.fsm_attenuation.is_some();
+    if has_post_fsm && options.routing != RoutingMode::FillSpillMerge {
+        return Err(Error::InvalidArgument(
+            "fsm_hazard_dir, fsm_recession, and fsm_attenuation require RoutingMode::FillSpillMerge"
+                .into(),
+        ));
+    }
+    if let Some(ref rec) = options.fsm_recession {
+        if !rec.et_cm_h.is_finite() || rec.et_cm_h < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "recession et_cm_h must be finite and >= 0, got {}",
+                rec.et_cm_h
+            )));
+        }
+        if !rec.seepage_cm_h.is_finite() || rec.seepage_cm_h < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "recession seepage_cm_h must be finite and >= 0, got {}",
+                rec.seepage_cm_h
+            )));
+        }
+        if !rec.max_recession_h.is_finite() || rec.max_recession_h <= 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "recession max_recession_h must be finite and > 0, got {}",
+                rec.max_recession_h
+            )));
+        }
+    }
+    if let Some(ref att) = options.fsm_attenuation {
+        let storm_dur_h = if let Some(ref hyeto) = options.hyetograph {
+            hyeto
+                .iter()
+                .map(|&(dt, _)| dt)
+                .sum::<f64>()
+                .min(options.simulation.rain_duration_h)
+        } else {
+            options.simulation.rain_duration_h
+        };
+        crate::fsm::validate_attenuation_options(att, Some(storm_dur_h))?;
+    }
     let sim_opts = &options.simulation;
 
     // Guard against output paths resolving to the input DEM before writing anything.
@@ -3640,6 +3715,18 @@ pub fn run_pipeline_with_control(
         candidate_outputs.push(out_dir.join("fsm_basins.csv"));
         candidate_outputs.push(out_dir.join("fsm_hydrograph.csv"));
     }
+    if let Some(ref hdir) = options.fsm_hazard_dir {
+        candidate_outputs.push(hdir.join("max_depth.tif"));
+        candidate_outputs.push(hdir.join("wse.tif"));
+        candidate_outputs.push(hdir.join("duration_h.tif"));
+    }
+    if options.fsm_recession.is_some() {
+        candidate_outputs.push(out_dir.join("fsm_recession_drain_time.tif"));
+        candidate_outputs.push(out_dir.join("fsm_recession_curve.csv"));
+    }
+    if options.fsm_attenuation.is_some() {
+        candidate_outputs.push(out_dir.join("fsm_hydrograph_attenuated.csv"));
+    }
     let candidate_refs: Vec<&Path> = candidate_outputs.iter().map(PathBuf::as_path).collect();
     crate::raster_ops::ensure_no_path_collision(in_dem, &candidate_refs)?;
     for opt_in in [
@@ -3663,8 +3750,11 @@ pub fn run_pipeline_with_control(
     );
     control.check_cancelled()?;
     std::fs::create_dir_all(out_dir)?;
-    // Recheck collisions after `out_dir` exists so non-canonical paths like
-    // `<new_dir>/../dem.tif` resolve via canonicalization before any writes.
+    if let Some(ref hdir) = options.fsm_hazard_dir {
+        std::fs::create_dir_all(hdir)?;
+    }
+    // Recheck collisions after `out_dir` (and `fsm_hazard_dir`) exist so non-canonical paths
+    // like `<new_dir>/../dem.tif` resolve via canonicalization before any writes.
     crate::raster_ops::ensure_no_path_collision(in_dem, &candidate_refs)?;
     for opt_in in [
         options.culverts_vector.as_deref(),
@@ -3878,57 +3968,131 @@ pub fn run_pipeline_with_control(
         antecedent_depth: ant_arr.as_ref(),
         hyetograph: options.hyetograph.as_deref(),
     };
-    let (fill_time, spill_paths, fsm_basins, fsm_basins_csv, fsm_hydrograph_csv, fsm_mass_balance) =
-        match options.routing {
-            RoutingMode::Static => {
-                let (ft, _num_sim_regions) =
-                    simulate_inundation_with_weighted_catchment_in_memory_with_control(
-                        &sink,
-                        &catchment_hierarchy,
-                        weighted_catchment_hierarchy.as_ref(),
-                        sim_opts,
-                        &forcing,
-                        &sub_cancel,
-                    )?;
-                let sp = delineate_spill_flow_paths_with_flowdirs(
-                    &dem_refined,
-                    &depressions,
-                    &ft,
-                    &flowdirs,
-                )?;
-                (ft, sp, None, None, None, None)
-            }
-            RoutingMode::FillSpillMerge => {
-                let fsm_forcing = FsmForcing {
-                    base: forcing,
-                    green_ampt: options.green_ampt,
-                    ..Default::default()
-                };
-                let fsm = simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree(
-                    &dem_refined,
+    let (
+        fill_time,
+        spill_paths,
+        fsm_basins,
+        fsm_basins_csv,
+        fsm_hydrograph_csv,
+        fsm_mass_balance,
+        fsm_hazard_max_depth_tif,
+        fsm_hazard_wse_tif,
+        fsm_hazard_duration_tif,
+        fsm_recession_drain_time_tif,
+        fsm_recession_curve_csv,
+        fsm_hydrograph_attenuated_csv,
+    ) = match options.routing {
+        RoutingMode::Static => {
+            let (ft, _num_sim_regions) =
+                simulate_inundation_with_weighted_catchment_in_memory_with_control(
                     &sink,
-                    &depressions,
+                    &catchment_hierarchy,
+                    weighted_catchment_hierarchy.as_ref(),
                     sim_opts,
-                    &fsm_forcing,
-                    &flowdirs,
-                    merge_tree_nodes.as_deref(),
+                    &forcing,
                     &sub_cancel,
                 )?;
+            let sp = delineate_spill_flow_paths_with_flowdirs(
+                &dem_refined,
+                &depressions,
+                &ft,
+                &flowdirs,
+            )?;
+            (
+                ft, sp, None, None, None, None, None, None, None, None, None, None,
+            )
+        }
+        RoutingMode::FillSpillMerge => {
+            let fsm_forcing = FsmForcing {
+                base: forcing,
+                green_ampt: options.green_ampt,
+                ..Default::default()
+            };
+            let fsm = simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree(
+                &dem_refined,
+                &sink,
+                &depressions,
+                sim_opts,
+                &fsm_forcing,
+                &flowdirs,
+                merge_tree_nodes.as_deref(),
+                &sub_cancel,
+            )?;
+            control.check_cancelled()?;
+            let basins_csv = out_dir.join("fsm_basins.csv");
+            write_fsm_basins_csv(&fsm.basins, &basins_csv)?;
+            let hydrograph_csv = out_dir.join("fsm_hydrograph.csv");
+            write_fsm_hydrograph_csv(&fsm.hydrograph, &hydrograph_csv)?;
+
+            let (hz_md, hz_wse, hz_dur) = if let Some(ref hdir) = options.fsm_hazard_dir {
                 control.check_cancelled()?;
-                let basins_csv = out_dir.join("fsm_basins.csv");
-                write_fsm_basins_csv(&fsm.basins, &basins_csv)?;
-                let hydrograph_csv = out_dir.join("fsm_hydrograph.csv");
-                write_fsm_hydrograph_csv(&fsm.hydrograph, &hydrograph_csv)?;
-                (
-                    fsm.fill_time,
-                    fsm.spill_paths,
-                    Some(fsm.basins),
-                    Some(basins_csv),
-                    Some(hydrograph_csv),
-                    Some(fsm.mass_balance),
-                )
-            }
-        };
+                let hazards = compute_fsm_hazard_rasters(
+                    &dem_refined,
+                    &fsm.fill_time,
+                    &depressions,
+                    &fsm,
+                    fsm.mass_balance.duration_h,
+                )?;
+                let (md, wse, dur) = write_fsm_hazard_rasters(&hazards, hdir, sim_opts.compress)?;
+                (Some(md), Some(wse), Some(dur))
+            } else {
+                (None, None, None)
+            };
+
+            let (rec_drain, rec_curve) = if let Some(ref rec_opts) = options.fsm_recession {
+                control.check_cancelled()?;
+                let rec =
+                    simulate_post_storm_recession(&dem_refined, &depressions, &fsm, rec_opts)?;
+                let drain_tif = out_dir.join("fsm_recession_drain_time.tif");
+                let curve_csv = out_dir.join("fsm_recession_curve.csv");
+                save_raster(
+                    &rec.drain_time_h,
+                    &drain_tif,
+                    Some("fsm_recession_drain_time"),
+                    sim_opts.compress,
+                )?;
+                let mut csv_buf =
+                    String::from("time_h,stored_vol_m3,inundated_area_m2,wet_basin_count\n");
+                for pt in &rec.curve {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        csv_buf,
+                        "{:.6},{:.4},{:.4},{}",
+                        pt.time_h, pt.stored_vol_m3, pt.inundated_area_m2, pt.wet_basin_count
+                    );
+                }
+                std::fs::write(&curve_csv, csv_buf)?;
+                (Some(drain_tif), Some(curve_csv))
+            } else {
+                (None, None)
+            };
+
+            let att_csv = if let Some(ref att_opts) = options.fsm_attenuation {
+                control.check_cancelled()?;
+                let attenuated = attenuate_fsm_hydrograph_with_options(&fsm.hydrograph, att_opts)?;
+                let att_path = out_dir.join("fsm_hydrograph_attenuated.csv");
+                write_fsm_hydrograph_csv(&attenuated, &att_path)?;
+                Some(att_path)
+            } else {
+                None
+            };
+
+            (
+                fsm.fill_time,
+                fsm.spill_paths,
+                Some(fsm.basins),
+                Some(basins_csv),
+                Some(hydrograph_csv),
+                Some(fsm.mass_balance),
+                hz_md,
+                hz_wse,
+                hz_dur,
+                rec_drain,
+                rec_curve,
+                att_csv,
+            )
+        }
+    };
     let steps =
         compute_inundation_step_summaries(&sink, &fill_time, num_steps, sim_opts.time_step_h);
 
@@ -4058,6 +4222,12 @@ pub fn run_pipeline_with_control(
         fsm_basins_csv,
         fsm_hydrograph_csv,
         fsm_mass_balance,
+        fsm_hazard_max_depth_tif,
+        fsm_hazard_wse_tif,
+        fsm_hazard_duration_tif,
+        fsm_recession_drain_time_tif,
+        fsm_recession_curve_csv,
+        fsm_hydrograph_attenuated_csv,
     };
 
     #[cfg(feature = "serde")]

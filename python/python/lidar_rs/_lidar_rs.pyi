@@ -323,6 +323,8 @@ def burn_streams(
     compress: bool = False,
 ) -> int: ...
 
+def crs_equivalent(a: str, b: str) -> bool: ...
+
 def delineate_depressions_merge_tree(
     sink_arr: NDArray[np.float64],
     dem_arr: NDArray[np.float64] | None = None,
@@ -335,6 +337,7 @@ def delineate_depressions_merge_tree(
     cell_size: float = 1.0,
     geotransform: Geotransform | None = None,
     crs: str | None = None,
+    dem_no_data: float | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> MergeTreeResult: ...
 
@@ -532,6 +535,7 @@ def run_pipeline(
     compress: bool = False,
     routing: str = "static",
     delineation_method: str = "level_set",
+    green_ampt: tuple[float, float, float] | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> PipelineResult: ...
 
