@@ -2868,15 +2868,6 @@ pub(crate) fn clean_stale_bundle_outputs(
     remove_if_not_kept(manifest_path);
 }
 
-/// Downloads a complete bundle of open U.S. federal datasets for `region` into `out_dir`.
-///
-/// Downloads every dataset listed in `opts.datasets` (defaulting to WBD, 3DEP DEM, NHD,
-/// NWI, USGS Transportation roads and railways, synthesized road- and rail-stream culverts, and
-/// NOAA Atlas 14 precipitation frequencies), caches files on disk, and writes `manifest.json`.
-///
-/// `out_dir` is scoped to a single region and option set (if `out_dir/manifest.json` records a
-/// different region or options, bundle outputs in `out_dir` are automatically refreshed), while
-/// [`DownloadOptions::tile_cache_dir`] can be shared safely across regions.
 /// Preserves previously recorded same-region bundle artifact paths in `manifest.json` when a
 /// partial-subset run requests only a subset of datasets. Keeping those paths recorded ensures a
 /// subsequent run for a *different* region still deletes every stale file belonging to the prior
@@ -2948,6 +2939,15 @@ fn merge_preserved_manifest_outputs(
     merged
 }
 
+/// Downloads a complete bundle of open U.S. federal datasets for `region` into `out_dir`.
+///
+/// Downloads every dataset listed in `opts.datasets` (defaulting to WBD, 3DEP DEM, NHD,
+/// NWI, USGS Transportation roads and railways, synthesized road- and rail-stream culverts, and
+/// NOAA Atlas 14 precipitation frequencies), caches files on disk, and writes `manifest.json`.
+///
+/// `out_dir` is scoped to a single region and option set (if `out_dir/manifest.json` records a
+/// different region or options, bundle outputs in `out_dir` are automatically refreshed), while
+/// [`DownloadOptions::tile_cache_dir`] can be shared safely across regions.
 pub fn download_federal_data(
     region: &Region,
     out_dir: impl AsRef<Path>,
@@ -3316,9 +3316,12 @@ fn validate_remote_url_public_dns(url: &str) -> Result<()> {
 /// Streams only the octree chunks overlapping an Area of Interest from a remote public HTTPS
 /// COPC (`.copc.laz`) or Entwine Point Tile (`ept.json`) dataset using HTTP range requests.
 ///
-/// Validates that `source_url` is a public `https://` URL (including checking resolved host
-/// addresses against non-public IP ranges) and scopes `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` on
-/// the calling thread so `terrio`'s remote reader refuses cross-origin redirects.
+/// Performs a lexical `https://` check plus a best-effort pre-flight DNS check rejecting literal
+/// or resolved non-public IP addresses, and scopes `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` on the
+/// calling thread so `terrio`'s remote reader refuses cross-origin redirects. Note that `terrio`
+/// resolves hosts independently (no IP pinning across DNS rebinding) and fetches child
+/// `ept-data`/`ept-hierarchy` URLs directly from the manifest; callers exposing this to untrusted
+/// URLs should still enforce egress controls at the network/sandbox layer.
 #[cfg(feature = "pointcloud")]
 pub fn stream_remote_pointcloud_aoi(
     opts: &EptStreamOptions,

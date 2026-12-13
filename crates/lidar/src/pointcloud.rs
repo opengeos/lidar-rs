@@ -2719,14 +2719,19 @@ fn lidar_to_tiled_grid_impl(
     // Cap each row band's pixel buffer at ~128 MiB so very wide rasters never allocate multi-GB
     // row-band buffers regardless of tile_size. Also reject single rows that alone exceed this cap.
     const MAX_ROW_BAND_BYTES: usize = 128 * 1024 * 1024;
-    let row_bytes = width.checked_mul(std::mem::size_of::<f64>());
-    if row_bytes.is_none_or(|b| b > MAX_ROW_BAND_BYTES) {
+    let Some(row_bytes) = width.checked_mul(std::mem::size_of::<f64>()) else {
+        return Err(Error::InvalidArgument(format!(
+            "tiled raster width ({width}) exceeds maximum single-row buffer limit ({} MiB)",
+            MAX_ROW_BAND_BYTES >> 20
+        )));
+    };
+    if row_bytes > MAX_ROW_BAND_BYTES {
         return Err(Error::InvalidArgument(format!(
             "tiled raster width ({width}) exceeds maximum single-row buffer limit ({} MiB)",
             MAX_ROW_BAND_BYTES >> 20
         )));
     }
-    let max_band_rows = (MAX_ROW_BAND_BYTES / row_bytes.unwrap().max(1)).max(1);
+    let max_band_rows = (MAX_ROW_BAND_BYTES / row_bytes.max(1)).max(1);
     let band_step_rows = tile_cells.min(max_band_rows);
 
     let mut row_bands: Vec<(usize, usize)> = Vec::new();

@@ -563,6 +563,29 @@ fn has_disallowed_remote_or_vfs_scheme(raw: &str) -> bool {
     false
 }
 
+fn ensure_under_allowed(
+    candidate: &Path,
+    display_path: &Path,
+    allowed_dirs: &[PathBuf],
+) -> Result<(), RpcError> {
+    let resolved = resolve_path_for_allowlist(candidate, 0).map_err(|e| {
+        (
+            INVALID_PARAMS,
+            format!("could not resolve path '{}': {e}", display_path.display()),
+        )
+    })?;
+    if !allowed_dirs.iter().any(|dir| resolved.starts_with(dir)) {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "path '{}' is outside the allowed directories configured via --allow-dir",
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_single_allowlist_path(p: &Path, allowed_dirs: &[PathBuf]) -> Result<(), RpcError> {
     let raw = p.to_string_lossy();
     if has_disallowed_remote_or_vfs_scheme(&raw) {
@@ -576,24 +599,7 @@ fn validate_single_allowlist_path(p: &Path, allowed_dirs: &[PathBuf]) -> Result<
     }
     // Always resolve `p` itself first so symlinks whose names happen to contain `.zip!`
     // (either file symlinks or directory symlinks along the path) cannot escape `--allow-dir`.
-    let resolved_full = resolve_path_for_allowlist(p, 0).map_err(|e| {
-        (
-            INVALID_PARAMS,
-            format!("could not resolve path '{}': {e}", p.display()),
-        )
-    })?;
-    if !allowed_dirs
-        .iter()
-        .any(|dir| resolved_full.starts_with(dir))
-    {
-        return Err((
-            INVALID_PARAMS,
-            format!(
-                "path '{}' is outside the allowed directories configured via --allow-dir",
-                p.display()
-            ),
-        ));
-    }
+    ensure_under_allowed(p, p, allowed_dirs)?;
     // `terrio` supports `<archive>.zip!<member>` VFS paths. Also validate the underlying archive
     // path and reject member traversal segments.
     let lower = raw.to_ascii_lowercase();
@@ -609,24 +615,7 @@ fn validate_single_allowlist_path(p: &Path, allowed_dirs: &[PathBuf]) -> Result<
             ));
         }
         let archive_path = PathBuf::from(&raw[..zip_pos + 4]);
-        let resolved_archive = resolve_path_for_allowlist(&archive_path, 0).map_err(|e| {
-            (
-                INVALID_PARAMS,
-                format!("could not resolve path '{}': {e}", p.display()),
-            )
-        })?;
-        if !allowed_dirs
-            .iter()
-            .any(|dir| resolved_archive.starts_with(dir))
-        {
-            return Err((
-                INVALID_PARAMS,
-                format!(
-                    "path '{}' is outside the allowed directories configured via --allow-dir",
-                    p.display()
-                ),
-            ));
-        }
+        ensure_under_allowed(&archive_path, p, allowed_dirs)?;
     }
     Ok(())
 }

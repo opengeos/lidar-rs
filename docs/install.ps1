@@ -115,25 +115,27 @@ function Install-Lidar {
         $dst = Join-Path $installDir "lidar.exe"
         $stage = Join-Path $installDir ("lidar." + [System.IO.Path]::GetRandomFileName() + ".exe")
         $old = Join-Path $installDir "lidar.exe.old"
-        Copy-Item (Join-Path $tmp "$name\lidar.exe") $stage -Force
         try {
-            & $stage --version | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
-        } catch {
-            Remove-Item $stage -Force -ErrorAction SilentlyContinue
-            throw "The downloaded lidar.exe does not run ($($_.Exception.Message))"
+            Copy-Item (Join-Path $tmp "$name\lidar.exe") $stage -Force
+            try {
+                & $stage --version | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
+            } catch {
+                throw "The downloaded lidar.exe does not run ($($_.Exception.Message))"
+            }
+            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $dst) { Move-Item $dst $old -Force }
+            try {
+                Move-Item $stage $dst -Force
+            } catch {
+                if (Test-Path $old) { Move-Item $old $dst -Force -ErrorAction SilentlyContinue }
+                throw
+            }
+            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+            Write-Host "lidar-installer: installed $dst"
+        } finally {
+            if (Test-Path $stage) { Remove-Item $stage -Force -ErrorAction SilentlyContinue }
         }
-        if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $dst) { Move-Item $dst $old -Force }
-        try {
-            Move-Item $stage $dst -Force
-        } catch {
-            Remove-Item $stage -Force -ErrorAction SilentlyContinue
-            if (Test-Path $old) { Move-Item $old $dst -Force -ErrorAction SilentlyContinue }
-            throw
-        }
-        if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-        Write-Host "lidar-installer: installed $dst"
     } finally {
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
