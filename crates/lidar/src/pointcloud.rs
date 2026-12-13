@@ -2810,9 +2810,10 @@ fn lidar_to_tiled_grid_impl(
         && options.dtm.ground_method == GroundFilterMethod::Preclassified;
 
     // For non-spatially-indexed point clouds (plain LAS/LAZ/PLY/E57) with multiple tiles and
-    // moderate point counts, read the file ONCE and bucketize points into overlapping padded
-    // tiles in a single O(N) pass instead of re-opening and re-decoding the entire file per tile.
-    const SINGLE_PASS_BUCKET_MAX_POINTS: u64 = 20_000_000;
+    // moderate point counts (up to 5M points, bounding peak memory to ~200 MB), read the file
+    // ONCE and bucketize points into overlapping padded tiles in a single O(N) pass instead of
+    // re-opening and re-decoding the entire file per tile.
+    const SINGLE_PASS_BUCKET_MAX_POINTS: u64 = 5_000_000;
     let lower_src = src_str.to_ascii_lowercase();
     let is_spatially_indexed = lower_src.ends_with(".copc.laz") || lower_src.ends_with("ept.json");
     let single_pass_cache: Option<(PointCloud, Vec<Vec<usize>>)> = if !is_spatially_indexed
@@ -2849,40 +2850,38 @@ fn lidar_to_tiled_grid_impl(
                 (min_x + pc0 as f64 * res, min_x + pc1 as f64 * res)
             })
             .collect();
-        if let Ok((xs, ys, _)) = extract_xyz(&cloud) {
-            let pad_f = pad_cells as f64;
-            let band_step_f = band_step_rows as f64;
-            let strip_step_f = tile_cells as f64;
-            for (idx, (&px, &py)) in xs.iter().zip(ys.iter()).enumerate() {
-                if !px.is_finite() || !py.is_finite() {
+        let (xs, ys, _zs) = extract_xyz(&cloud)?;
+        let pad_f = pad_cells as f64;
+        let band_step_f = band_step_rows as f64;
+        let strip_step_f = tile_cells as f64;
+        for (idx, (&px, &py)) in xs.iter().zip(ys.iter()).enumerate() {
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            let rf = (top_y - py) / res;
+            let cf = (px - min_x) / res;
+            let b_lo = (((rf - pad_f - 1.0).max(0.0) / band_step_f).floor() as usize)
+                .min(n_bands.saturating_sub(1));
+            let b_hi = (((rf + pad_f + 1.0).max(0.0) / band_step_f).floor() as usize)
+                .min(n_bands.saturating_sub(1));
+            let s_lo = (((cf - pad_f - 1.0).max(0.0) / strip_step_f).floor() as usize)
+                .min(n_strips.saturating_sub(1));
+            let s_hi = (((cf + pad_f + 1.0).max(0.0) / strip_step_f).floor() as usize)
+                .min(n_strips.saturating_sub(1));
+            for (bi, &(by0, by1)) in band_y_bounds.iter().enumerate().take(b_hi + 1).skip(b_lo) {
+                if py < by0 || py > by1 {
                     continue;
                 }
-                let rf = (top_y - py) / res;
-                let cf = (px - min_x) / res;
-                let b_lo = (((rf - pad_f - 1.0).max(0.0) / band_step_f).floor() as usize)
-                    .min(n_bands.saturating_sub(1));
-                let b_hi = (((rf + pad_f + 1.0).max(0.0) / band_step_f).floor() as usize)
-                    .min(n_bands.saturating_sub(1));
-                let s_lo = (((cf - pad_f - 1.0).max(0.0) / strip_step_f).floor() as usize)
-                    .min(n_strips.saturating_sub(1));
-                let s_hi = (((cf + pad_f + 1.0).max(0.0) / strip_step_f).floor() as usize)
-                    .min(n_strips.saturating_sub(1));
-                for (bi, &(by0, by1)) in band_y_bounds.iter().enumerate().take(b_hi + 1).skip(b_lo)
+                let row_off = bi * n_strips;
+                for (si, &(sx0, sx1)) in strip_x_bounds.iter().enumerate().take(s_hi + 1).skip(s_lo)
                 {
-                    if py < by0 || py > by1 {
-                        continue;
-                    }
-                    let row_off = bi * n_strips;
-                    for (si, &(sx0, sx1)) in
-                        strip_x_bounds.iter().enumerate().take(s_hi + 1).skip(s_lo)
-                    {
-                        if px >= sx0 && px <= sx1 {
-                            buckets[row_off + si].push(idx);
-                        }
+                    if px >= sx0 && px <= sx1 {
+                        buckets[row_off + si].push(idx);
                     }
                 }
             }
         }
+        drop((xs, ys, _zs));
         Some((cloud, buckets))
     } else {
         None
@@ -2921,7 +2920,8 @@ fn lidar_to_tiled_grid_impl(
         let pad_y1 = top_y - pad_r0 as f64 * res;
         let pad_y0 = top_y - pad_r1 as f64 * res;
 
-        let run_tile = |(strip_idx, &(core_c0, core_c1)): (usize, &(usize, usize))| -> Result<(usize, usize, Vec<f64>)> {
+        let run_tile = |(strip_idx, &(core_c0, core_c1)): (usize, &(usize, usize))|
+         -> Result<(usize, usize, Vec<f64>)> {
             control.check_cancelled()?;
             let pad_c0 = core_c0.saturating_sub(pad_cells);
             let pad_c1 = (core_c1 + pad_cells).min(width);

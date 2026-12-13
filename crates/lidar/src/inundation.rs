@@ -3235,7 +3235,7 @@ pub fn run_full_pipeline_in_memory_with_control(
                 min_depth: sim_opts.min_depth,
                 topology: Topology::D8,
                 dem_is_refined: true,
-                max_rating_curve_points: Some(64),
+                max_rating_curve_points: None,
             };
             let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
                 &sinks.sink,
@@ -3749,14 +3749,16 @@ pub fn run_pipeline_with_control(
     // have been extracted; drop them before downstream hierarchy and inundation allocations.
     drop(dem);
     let crate::filling::InMemorySinks {
+        dem_filled,
         dem_refined,
+        dem_diff,
+        region,
         depth: sink_depth_full,
         sink,
         depressions: sink_depressions,
-        ..
     } = sinks;
     let num_sink_regions = sink_depressions.len();
-    drop(sink_depressions);
+    drop((dem_filled, dem_diff, region, sink_depressions));
     let (_, _, _, _, cell_area) = crate::region::safe_crs_metric_basis(
         &dem_projection,
         &dem_geotransform,
@@ -3796,11 +3798,7 @@ pub fn run_pipeline_with_control(
                 min_depth: sim_opts.min_depth,
                 topology: Topology::D8,
                 dem_is_refined: true,
-                max_rating_curve_points: if options.export_graph {
-                    Some(64)
-                } else {
-                    Some(0)
-                },
+                max_rating_curve_points: if options.export_graph { None } else { Some(0) },
             };
             let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
                 &sink,
