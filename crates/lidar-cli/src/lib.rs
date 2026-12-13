@@ -2459,6 +2459,7 @@ fn dispatch(
                 bool_comb_tif: comb_tif,
                 export_gpkg: gpkg,
                 compress,
+                ..Default::default()
             };
             let res = delineate_depressions(&in_sink, &out_dir, &opts)?;
             if json {
@@ -2502,6 +2503,7 @@ fn dispatch(
                 bool_comb_tif: comb_tif,
                 export_gpkg: gpkg,
                 compress,
+                ..Default::default()
             };
             let res = delineate_mounts(&input, &out_dir, &opts)?;
             if json {
@@ -3545,6 +3547,7 @@ fn dispatch(
                 write_gpkg,
                 breach,
                 compress,
+                ..Default::default()
             };
             let control = make_progress_control(verbosity);
             let res = delineate_depressions_tiled_with_control(

@@ -282,6 +282,7 @@ fn selectable_delineation_method_merge_tree_across_pipeline_graph_and_tiling() {
             write_gpkg: false,
             breach: None,
             compress: true,
+            ..Default::default()
         },
     )
     .unwrap();

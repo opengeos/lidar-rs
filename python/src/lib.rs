@@ -1313,6 +1313,7 @@ fn delineate_depressions<'py>(
         bool_comb_tif,
         export_gpkg,
         compress,
+        ..Default::default()
     };
     let in_sink = in_sink.to_string();
     let out_dir = out_dir.to_string();
@@ -1375,6 +1376,7 @@ fn delineate_mounts<'py>(
         bool_comb_tif,
         export_gpkg,
         compress,
+        ..Default::default()
     };
     let in_dem = in_dem.to_string();
     let out_dir = out_dir.to_string();
@@ -4258,6 +4260,7 @@ fn delineate_depressions_tiled<'py>(
         write_gpkg,
         breach: None,
         compress,
+        ..Default::default()
     };
     let res = py
         .detach(move || {
