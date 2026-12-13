@@ -3004,10 +3004,14 @@ pub fn attenuate_fsm_hydrograph(
 ///
 /// Returns [`Error::InvalidArgument`] if the required number of bins exceeds
 /// `200_000` (e.g., for very small `dt_h` relative to storm duration and recession tail).
-pub fn attenuate_fsm_hydrograph_with_options(
-    hydrograph: &[FsmHydrographPoint],
+const MAX_ATTENUATION_RESERVOIRS: usize = 64;
+
+/// Validates Nash linear-reservoir attenuation options (optionally preflight-checking
+/// the step count against `MAX_ATTENUATION_STEPS` when `storm_duration_h` is known).
+pub(crate) fn validate_attenuation_options(
     options: &SpillAttenuationOptions,
-) -> Result<Vec<FsmHydrographPoint>> {
+    storm_duration_h: Option<f64>,
+) -> Result<()> {
     if !options.mean_travel_time_h.is_finite() || options.mean_travel_time_h < 0.0 {
         return Err(Error::InvalidArgument(format!(
             "mean_travel_time_h must be finite and >= 0, got {}",
@@ -3020,8 +3024,11 @@ pub fn attenuate_fsm_hydrograph_with_options(
             options.dt_h
         )));
     }
-    if options.num_reservoirs == 0 {
-        return Err(Error::InvalidArgument("num_reservoirs must be >= 1".into()));
+    if options.num_reservoirs == 0 || options.num_reservoirs > MAX_ATTENUATION_RESERVOIRS {
+        return Err(Error::InvalidArgument(format!(
+            "num_reservoirs must be in 1..={MAX_ATTENUATION_RESERVOIRS}, got {}",
+            options.num_reservoirs
+        )));
     }
     if let Some(tail) = options.tail_duration_h
         && (!tail.is_finite() || tail < 0.0)
@@ -3030,6 +3037,26 @@ pub fn attenuate_fsm_hydrograph_with_options(
             "tail_duration_h must be finite and >= 0, got {tail}"
         )));
     }
+    if let Some(dur_h) = storm_duration_h
+        && dur_h > 0.0
+        && options.mean_travel_time_h > 0.0
+    {
+        let tail_h = options.tail_duration_h.unwrap_or(0.0);
+        let raw_steps = ((dur_h + tail_h) / options.dt_h).ceil();
+        if !raw_steps.is_finite() || raw_steps > MAX_ATTENUATION_STEPS as f64 {
+            return Err(Error::InvalidArgument(format!(
+                "attenuation requires {raw_steps} steps (exceeds limit {MAX_ATTENUATION_STEPS}); increase dt_h or reduce tail_duration_h"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn attenuate_fsm_hydrograph_with_options(
+    hydrograph: &[FsmHydrographPoint],
+    options: &SpillAttenuationOptions,
+) -> Result<Vec<FsmHydrographPoint>> {
+    validate_attenuation_options(options, None)?;
     if hydrograph.len() < 2 || options.mean_travel_time_h == 0.0 {
         return Ok(hydrograph.to_vec());
     }

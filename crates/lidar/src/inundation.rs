@@ -3663,23 +3663,12 @@ pub fn run_pipeline_with_control(
         }
     }
     if let Some(ref att) = options.fsm_attenuation {
-        if !att.mean_travel_time_h.is_finite() || att.mean_travel_time_h < 0.0 {
-            return Err(Error::InvalidArgument(format!(
-                "attenuation mean_travel_time_h must be finite and >= 0, got {}",
-                att.mean_travel_time_h
-            )));
-        }
-        if !att.dt_h.is_finite() || att.dt_h <= 0.0 {
-            return Err(Error::InvalidArgument(format!(
-                "attenuation dt_h must be finite and > 0, got {}",
-                att.dt_h
-            )));
-        }
-        if att.num_reservoirs == 0 {
-            return Err(Error::InvalidArgument(
-                "attenuation num_reservoirs must be >= 1".into(),
-            ));
-        }
+        let storm_dur_h = if let Some(ref hyeto) = options.hyetograph {
+            hyeto.iter().map(|&(dt, _)| dt).sum()
+        } else {
+            options.simulation.rain_duration_h
+        };
+        crate::fsm::validate_attenuation_options(att, Some(storm_dur_h))?;
     }
     let sim_opts = &options.simulation;
 
@@ -3754,8 +3743,11 @@ pub fn run_pipeline_with_control(
     );
     control.check_cancelled()?;
     std::fs::create_dir_all(out_dir)?;
-    // Recheck collisions after `out_dir` exists so non-canonical paths like
-    // `<new_dir>/../dem.tif` resolve via canonicalization before any writes.
+    if let Some(ref hdir) = options.fsm_hazard_dir {
+        std::fs::create_dir_all(hdir)?;
+    }
+    // Recheck collisions after `out_dir` (and `fsm_hazard_dir`) exist so non-canonical paths
+    // like `<new_dir>/../dem.tif` resolve via canonicalization before any writes.
     crate::raster_ops::ensure_no_path_collision(in_dem, &candidate_refs)?;
     for opt_in in [
         options.culverts_vector.as_deref(),

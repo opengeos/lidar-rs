@@ -68,6 +68,28 @@ fn pipeline_config_post_fsm_fields_and_summary_json_sync() {
         assert_eq!(stdout_val[key], summary_val[key]);
         assert!(Path::new(summary_val[key].as_str().unwrap()).exists());
     }
+    let att_csv = std::fs::read_to_string(
+        summary_val["fsm_hydrograph_attenuated_csv"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let times: Vec<f64> = att_csv
+        .lines()
+        .skip(1)
+        .take(2)
+        .filter_map(|l| l.split(',').next()?.parse::<f64>().ok())
+        .collect();
+    assert_eq!(
+        times.len(),
+        2,
+        "expected at least 2 attenuated rows: {att_csv}"
+    );
+    assert!(
+        ((times[1] - times[0]) - 0.5).abs() < 1e-6,
+        "expected configured attenuate_dt_h=0.5, got {:?}",
+        times
+    );
 }
 
 #[test]
@@ -206,9 +228,14 @@ fn mcp_preview_verbose_json_scrubs_temp_output_path() {
     let text = content[0]["text"].as_str().unwrap();
     let mut de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
     let parsed = de.next().unwrap().unwrap();
+    let suffix = &text[de.byte_offset()..];
     assert!(
         parsed["output"].is_null(),
         "temporary path leaked in preview -v --json: {text}"
     );
     assert_eq!(parsed["inline_image"], Value::Bool(true));
+    assert!(
+        suffix.contains("completed in"),
+        "expected verbose diagnostic suffix to survive JSON rewrite, got: {suffix:?}"
+    );
 }

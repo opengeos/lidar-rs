@@ -2144,13 +2144,22 @@ fn dispatch(
             }
             let dem = load_raster::<f64>(&input, None)?;
             if let Some(ref dir_path) = direction {
-                let dir = dinf_flow_direction(&dem)?;
                 ensure_parent_dir(dir_path)?;
+                ensure_no_cli_path_collision(&input, dir_path)?;
+            }
+            if let Some(ref acc_path) = accumulation {
+                ensure_parent_dir(acc_path)?;
+                ensure_no_cli_path_collision(&input, acc_path)?;
+            }
+            if let (Some(dir_p), Some(acc_p)) = (&direction, &accumulation) {
+                ensure_no_cli_path_collision(dir_p, acc_p)?;
+            }
+            if let Some(ref dir_path) = direction {
+                let dir = dinf_flow_direction(&dem)?;
                 save_raster(&dir, dir_path, Some("dinf_flow_direction"), compress)?;
             }
             if let Some(ref acc_path) = accumulation {
                 let acc = dinf_flow_accumulation(&dem)?;
-                ensure_parent_dir(acc_path)?;
                 save_raster(&acc, acc_path, Some("dinf_flow_accumulation"), compress)?;
             }
             if json {
@@ -2181,6 +2190,7 @@ fn dispatch(
             let dem = load_raster::<f64>(&input, None)?;
             let acc = mfd_flow_accumulation(&dem, exponent)?;
             ensure_parent_dir(&output)?;
+            ensure_no_cli_path_collision(&input, &output)?;
             save_raster(&acc, &output, Some("mfd_flow_accumulation"), compress)?;
             if json {
                 print_json(&json!({
@@ -2211,6 +2221,10 @@ fn dispatch(
             };
             let twi = compute_twi(&dem, fa.as_ref())?;
             ensure_parent_dir(&output)?;
+            ensure_no_cli_path_collision(&input, &output)?;
+            if let Some(ref fa_path) = flow_acc {
+                ensure_no_cli_path_collision(fa_path, &output)?;
+            }
             save_raster(&twi, &output, Some("twi"), compress)?;
             if json {
                 print_json(&json!({
@@ -2253,6 +2267,10 @@ fn dispatch(
                 compute_hand_from_threshold(&dem, thresh)?
             };
             ensure_parent_dir(&output)?;
+            ensure_no_cli_path_collision(&input, &output)?;
+            if let Some(ref mask_path) = stream_mask {
+                ensure_no_cli_path_collision(mask_path, &output)?;
+            }
             save_raster(&hand, &output, Some("hand"), compress)?;
             if json {
                 print_json(&json!({
@@ -2341,6 +2359,12 @@ fn dispatch(
                 )?,
             };
             std::fs::create_dir_all(&out_dir)?;
+            for cand in [&id_path, &lvl_path, &csv_path, &nodes_path, &curves_path] {
+                ensure_no_cli_path_collision(&input, cand)?;
+                if let Some(ref d) = dem {
+                    ensure_no_cli_path_collision(d, cand)?;
+                }
+            }
             save_raster(
                 &res.depressions.depression_id,
                 &id_path,
@@ -3287,6 +3311,18 @@ fn dispatch(
             if routing_mode == RoutingMode::FillSpillMerge {
                 candidate_outputs.push(out_dir.join("fsm_basins.csv"));
                 candidate_outputs.push(out_dir.join("fsm_hydrograph.csv"));
+            }
+            if let Some(ref hdir) = hazard_dir {
+                candidate_outputs.push(hdir.join("max_depth.tif"));
+                candidate_outputs.push(hdir.join("max_wse.tif"));
+                candidate_outputs.push(hdir.join("inundation_duration_h.tif"));
+            }
+            if fsm_recession.is_some() {
+                candidate_outputs.push(out_dir.join("fsm_recession_drain_time.tif"));
+                candidate_outputs.push(out_dir.join("fsm_recession_curve.csv"));
+            }
+            if fsm_attenuation.is_some() {
+                candidate_outputs.push(out_dir.join("fsm_hydrograph_attenuated.csv"));
             }
             if let Some(ref cfg_path) = config {
                 for cand in &candidate_outputs {
