@@ -504,6 +504,11 @@ fn discover_flood_frames(in_flood_dir: &Path) -> Result<Vec<PathBuf>> {
 /// Pixel height of the status banner prepended to animated inundation GIF frames.
 pub const ANIMATION_BANNER_HEIGHT: usize = 22;
 
+#[inline]
+fn scale_idx(dst: usize, src_len: usize, dst_len: usize) -> usize {
+    (((dst as u64 * src_len as u64) / dst_len as u64) as usize).min(src_len - 1)
+}
+
 fn compute_gif_dimensions(
     sw: usize,
     sh: usize,
@@ -517,6 +522,20 @@ fn compute_gif_dimensions(
     }
     if sw == 0 || sh == 0 {
         return Err(Error::InvalidArgument("input DEM is empty".into()));
+    }
+    if let Some(dt) = options.time_step_h
+        && (!dt.is_finite() || dt <= 0.0)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "time_step_h must be finite and > 0, got {dt}"
+        )));
+    }
+    if let Some(r) = options.rain_intensity_cm_h
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "rain_intensity_cm_h must be finite and >= 0, got {r}"
+        )));
     }
     let (dw, dh) = match options.max_dimension {
         Some(max_dim) if max_dim > 0 && (sw > max_dim || sh > max_dim) => {
@@ -758,11 +777,11 @@ where
             let len = dw * dh;
             let mut words = vec![0u64; len.div_ceil(64)];
             for y in 0..dh {
-                let sy = (y * sh / dh).min(sh - 1);
+                let sy = scale_idx(y, sh, dh);
                 let dst_row = y * dw;
                 let src_row = sy * sw;
                 for x in 0..dw {
-                    let sx = (x * sw / dw).min(sw - 1);
+                    let sx = scale_idx(x, sw, dw);
                     if wet[src_row + sx] {
                         let i = dst_row + x;
                         words[i >> 6] |= 1u64 << (i & 63);
@@ -854,9 +873,9 @@ where
         body.copy_from_slice(&base_rgb);
         if let Some(ref wet_full) = owned_wet {
             for y in 0..dh {
-                let sy = (y * sh / dh).min(sh - 1);
+                let sy = scale_idx(y, sh, dh);
                 for x in 0..dw {
-                    let sx = (x * sw / dw).min(sw - 1);
+                    let sx = scale_idx(x, sw, dw);
                     if wet_full[sy * sw + sx] {
                         let p = (y * dw + x) * 3;
                         body[p] = (body[p] as f32 * inv_alpha + wr as f32 * alpha).round() as u8;
@@ -869,10 +888,10 @@ where
             }
         } else if let Some(ref packed) = cached_wet[src_idx] {
             for y in 0..dh {
-                let sy = (y * sh / dh).min(sh - 1);
+                let sy = scale_idx(y, sh, dh);
                 for x in 0..dw {
                     let is_wet = if need_full_wet_for_spills {
-                        let sx = (x * sw / dw).min(sw - 1);
+                        let sx = scale_idx(x, sw, dw);
                         packed.get(sy * sw + sx)
                     } else {
                         packed.get(y * dw + x)
@@ -1601,9 +1620,9 @@ pub fn render_dem_preview_png_bytes(
         let ov_data = ov.data();
         let ov_nd = ov.no_data();
         for dr in 0..dh {
-            let sr = dr * sh / dh;
+            let sr = scale_idx(dr, sh, dh);
             for dc in 0..dw {
-                let sc = dc * sw / dw;
+                let sc = scale_idx(dc, sw, dw);
                 let v = ov_data[sr * sw + sc];
                 if v.is_finite() && !v.rd_eq(ov_nd) && v > 0.0 {
                     let p = (dr * dw + dc) * 3;
@@ -1613,6 +1632,17 @@ pub fn render_dem_preview_png_bytes(
                 }
             }
         }
+    }
+    if !options.overlay_polylines.is_empty() {
+        draw_overlay_polylines(
+            &mut rgb,
+            dw,
+            dh,
+            sw,
+            sh,
+            &options.overlay_polylines,
+            options.overlay_rgb,
+        );
     }
     let legend_label = options.legend_label.as_deref().unwrap_or("DEPTH");
     if options.show_scale_bar && !is_geographic_crs(&dem.projection, dem.geotransform) {
@@ -1704,9 +1734,9 @@ pub fn export_inundation_frames_png(
         let body = &mut frame_rgb[ANIMATION_BANNER_HEIGHT * dw * 3..];
         body.copy_from_slice(&bg);
         for dr in 0..dh {
-            let sr = dr * sh / dh;
+            let sr = scale_idx(dr, sh, dh);
             for dc in 0..dw {
-                let sc = dc * sw / dw;
+                let sc = scale_idx(dc, sw, dw);
                 if wet[sr * sw + sc] {
                     let p = (dr * dw + dc) * 3;
                     body[p] = (body[p] as f32 * inv_alpha + wr as f32 * alpha).round() as u8;

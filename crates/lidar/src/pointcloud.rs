@@ -736,14 +736,26 @@ pub fn read_lidar_windowed(path: impl AsRef<Path>, opts: &LidarReadOptions) -> R
                 b[3].min(pb[3]),
             ];
             if inter[0] > inter[2] || inter[1] > inter[3] {
-                return Ok(PointCloud::new(
-                    vec![
-                        Dimension::new("x", Values::F64(Vec::new())),
-                        Dimension::new("y", Values::F64(Vec::new())),
-                        Dimension::new("z", Values::F64(Vec::new())),
-                    ],
-                    cloud_crs,
-                ));
+                let dims = reader
+                    .dimensions()
+                    .into_iter()
+                    .map(|(name, vt)| {
+                        let vals = match vt {
+                            terrio::pointcloud::ValueType::U8 => Values::U8(Vec::new()),
+                            terrio::pointcloud::ValueType::I8 => Values::I8(Vec::new()),
+                            terrio::pointcloud::ValueType::U16 => Values::U16(Vec::new()),
+                            terrio::pointcloud::ValueType::I16 => Values::I16(Vec::new()),
+                            terrio::pointcloud::ValueType::U32 => Values::U32(Vec::new()),
+                            terrio::pointcloud::ValueType::I32 => Values::I32(Vec::new()),
+                            terrio::pointcloud::ValueType::U64 => Values::U64(Vec::new()),
+                            terrio::pointcloud::ValueType::I64 => Values::I64(Vec::new()),
+                            terrio::pointcloud::ValueType::F32 => Values::F32(Vec::new()),
+                            terrio::pointcloud::ValueType::F64 => Values::F64(Vec::new()),
+                        };
+                        Dimension::new(&name, vals)
+                    })
+                    .collect();
+                return Ok(PointCloud::new(dims, cloud_crs));
             }
             Some(inter)
         }
@@ -2752,15 +2764,25 @@ fn lidar_to_tiled_grid_impl(
 
     // Always stage into a sibling temp GeoTIFF/COG and atomically rename upon completion so
     // mid-run cancellation or I/O errors never leave a partial/corrupt output file.
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stem = out_raster
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("tiled");
-    let uniq = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let temp_stage =
-        out_raster.with_file_name(format!(".{stem}.tmp_{}_{uniq}.tif", std::process::id()));
+    let pid = std::process::id();
+    let temp_stage = loop {
+        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = out_raster.with_file_name(format!(".{stem}.tmp_{pid}_{seq}.tif"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
 
     struct TempFileGuard(Option<PathBuf>);
     impl TempFileGuard {
@@ -2779,13 +2801,7 @@ fn lidar_to_tiled_grid_impl(
     let stream_str = path_to_str(&temp_stage)?;
 
     let header_ds = build_streaming_f64_header(width, height, gt, &crs, nodata);
-    let mut write_opts = RasterWriteOptions::default();
-    if options.dtm.cog {
-        write_opts.driver = Some(terrio::formats::RasterDriver::Cog);
-    }
-    if options.dtm.compress {
-        write_opts.compression = Some("DEFLATE".into());
-    }
+    let write_opts = raster_write_options(options.dtm.compress, options.dtm.cog);
     let mut writer = GeoTiffWriter::create(stream_str, &header_ds, &write_opts)?;
 
     let preclassified_only = matches!(product, TiledGridProduct::Dtm)

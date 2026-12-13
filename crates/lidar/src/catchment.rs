@@ -364,16 +364,24 @@ pub fn extract_sink_labels_from_raster(
     let mut max_id = 0u32;
     let mut fg_count = 0usize;
     let mut matches_dem_count = 0usize;
+    let mut zero_matches_dem = false;
     for (idx, &v) in sink_arr.data().iter().enumerate() {
         if is_bg(v) {
             continue;
         }
         fg_count += 1;
         let dz = dem_data[idx];
-        if dz.is_finite() && (v - dz).abs() <= 1e-9 {
+        let matches_dem = dz.is_finite() && (v - dz).abs() <= 1e-9;
+        if matches_dem {
             matches_dem_count += 1;
         }
-        if all_pos_int && v != 0.0 {
+        if v == 0.0 {
+            if matches_dem {
+                zero_matches_dem = true;
+            }
+            continue;
+        }
+        if all_pos_int {
             if v < 1.0 || v.fract() != 0.0 || v > u32::MAX as f64 {
                 all_pos_int = false;
             } else {
@@ -385,14 +393,16 @@ pub fn extract_sink_labels_from_raster(
             }
         }
     }
-    // Only treat the raster as pre-labeled region IDs when its foreground values form a
-    // dense 1..=N integer sequence (matching `region.tif`) and do not simply mirror the
-    // underlying DEM elevations (e.g. coastal integer elevation bands 1..=K in `sink.tif`).
+    // Only treat the raster as pre-labeled region IDs when its non-zero foreground values
+    // form a dense 1..=N integer sequence (matching `region.tif`), do not simply mirror the
+    // underlying DEM elevations, and do not contain `0.0` cells matching `0.0` DEM elevations
+    // (which indicate coastal elevation sinks rather than 0-valued label background).
     let is_elevation_copy = fg_count > 0 && matches_dem_count == fg_count;
     let is_dense_label_map = all_pos_int
         && !unique_ids.is_empty()
         && max_id as usize == unique_ids.len()
-        && !is_elevation_copy;
+        && !is_elevation_copy
+        && !zero_matches_dem;
     if is_dense_label_map {
         let labels = sink_arr
             .data()
@@ -1278,7 +1288,15 @@ pub fn delineate_catchment_hierarchy_in_memory(
     depression_level: &Array2D<i32>,
     min_size: usize,
 ) -> Result<(Array2D<f64>, Vec<CatchmentHierarchyRecord>)> {
-    let res = delineate_catchment_hierarchy_impl(dem, depression_level, min_size, None, None)?;
+    let res = delineate_catchment_hierarchy_impl(
+        dem,
+        depression_level,
+        min_size,
+        None,
+        None,
+        Topology::D4,
+        false,
+    )?;
     Ok((res.catchment_hierarchy, res.records))
 }
 
@@ -1300,7 +1318,15 @@ pub fn delineate_catchment_hierarchy_weighted_in_memory(
     min_size: usize,
     runoff_coeff: Option<&Array2D<f64>>,
 ) -> Result<InMemoryCatchmentHierarchy> {
-    delineate_catchment_hierarchy_impl(dem, depression_level, min_size, runoff_coeff, None)
+    delineate_catchment_hierarchy_impl(
+        dem,
+        depression_level,
+        min_size,
+        runoff_coeff,
+        None,
+        Topology::D4,
+        false,
+    )
 }
 
 /// Internal variant of [`delineate_catchment_hierarchy_in_memory`] reusing precomputed
@@ -1311,24 +1337,65 @@ pub(crate) fn delineate_catchment_hierarchy_with_flowdirs(
     min_size: usize,
     flowdirs: &Array2D<D8Flowdir>,
 ) -> Result<(Array2D<f64>, Vec<CatchmentHierarchyRecord>)> {
-    let res = delineate_catchment_hierarchy_weighted_with_flowdirs(
+    delineate_catchment_hierarchy_with_flowdirs_mode(
+        dem,
+        depression_level,
+        min_size,
+        flowdirs,
+        Topology::D4,
+        false,
+    )
+}
+
+pub(crate) fn delineate_catchment_hierarchy_with_flowdirs_mode(
+    dem: &Array2D<f64>,
+    depression_level: &Array2D<i32>,
+    min_size: usize,
+    flowdirs: &Array2D<D8Flowdir>,
+    topology: Topology,
+    inclusive_min_size: bool,
+) -> Result<(Array2D<f64>, Vec<CatchmentHierarchyRecord>)> {
+    let res = delineate_catchment_hierarchy_weighted_with_flowdirs_mode(
         dem,
         depression_level,
         min_size,
         None,
         flowdirs,
+        topology,
+        inclusive_min_size,
     )?;
     Ok((res.catchment_hierarchy, res.records))
 }
 
 /// Internal weighted variant reusing precomputed resolved D8 flow directions across
 /// pipeline stages.
+#[allow(dead_code)]
 pub(crate) fn delineate_catchment_hierarchy_weighted_with_flowdirs(
     dem: &Array2D<f64>,
     depression_level: &Array2D<i32>,
     min_size: usize,
     runoff_coeff: Option<&Array2D<f64>>,
     flowdirs: &Array2D<D8Flowdir>,
+) -> Result<InMemoryCatchmentHierarchy> {
+    delineate_catchment_hierarchy_weighted_with_flowdirs_mode(
+        dem,
+        depression_level,
+        min_size,
+        runoff_coeff,
+        flowdirs,
+        Topology::D4,
+        false,
+    )
+}
+
+pub(crate) fn delineate_catchment_hierarchy_weighted_with_flowdirs_mode(
+    dem: &Array2D<f64>,
+    depression_level: &Array2D<i32>,
+    min_size: usize,
+    runoff_coeff: Option<&Array2D<f64>>,
+    flowdirs: &Array2D<D8Flowdir>,
+    topology: Topology,
+    inclusive_min_size: bool,
 ) -> Result<InMemoryCatchmentHierarchy> {
     if flowdirs.width() != dem.width() || flowdirs.height() != dem.height() {
         return Err(Error::DimensionMismatch(format!(
@@ -1345,6 +1412,8 @@ pub(crate) fn delineate_catchment_hierarchy_weighted_with_flowdirs(
         min_size,
         runoff_coeff,
         Some(flowdirs),
+        topology,
+        inclusive_min_size,
     )
 }
 
@@ -1354,6 +1423,8 @@ fn delineate_catchment_hierarchy_impl(
     min_size: usize,
     runoff_coeff: Option<&Array2D<f64>>,
     precomputed_flowdirs: Option<&Array2D<D8Flowdir>>,
+    topology: Topology,
+    inclusive_min_size: bool,
 ) -> Result<InMemoryCatchmentHierarchy> {
     crate::inundation::validate_grid_alignment(dem, depression_level, "depression_level")?;
     if let Some(rc) = runoff_coeff {
@@ -1469,12 +1540,44 @@ fn delineate_catchment_hierarchy_impl(
 
             let r = g_idx / w;
             let c = g_idx % w;
-            let nbrs = [
-                if r > 0 { Some(g_idx - w) } else { None },
-                if r + 1 < h { Some(g_idx + w) } else { None },
-                if c > 0 { Some(g_idx - 1) } else { None },
-                if c + 1 < w { Some(g_idx + 1) } else { None },
-            ];
+            let nbrs: [Option<usize>; 8] = match topology {
+                Topology::D4 => [
+                    if r > 0 { Some(g_idx - w) } else { None },
+                    if r + 1 < h { Some(g_idx + w) } else { None },
+                    if c > 0 { Some(g_idx - 1) } else { None },
+                    if c + 1 < w { Some(g_idx + 1) } else { None },
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+                Topology::D8 => [
+                    if r > 0 { Some(g_idx - w) } else { None },
+                    if r + 1 < h { Some(g_idx + w) } else { None },
+                    if c > 0 { Some(g_idx - 1) } else { None },
+                    if c + 1 < w { Some(g_idx + 1) } else { None },
+                    if r > 0 && c > 0 {
+                        Some(g_idx - w - 1)
+                    } else {
+                        None
+                    },
+                    if r > 0 && c + 1 < w {
+                        Some(g_idx - w + 1)
+                    } else {
+                        None
+                    },
+                    if r + 1 < h && c > 0 {
+                        Some(g_idx + w - 1)
+                    } else {
+                        None
+                    },
+                    if r + 1 < h && c + 1 < w {
+                        Some(g_idx + w + 1)
+                    } else {
+                        None
+                    },
+                ],
+            };
             for n_idx in nbrs.into_iter().flatten() {
                 let nb = graph.grid_to_dep[n_idx];
                 if nb != DEP_NONE && active[nb as usize] {
@@ -1537,10 +1640,15 @@ fn delineate_catchment_hierarchy_impl(
         // Resolve unique roots among cells activated at this level whose total size > min_size
         // (matching region_group's `count > min_size` criterion) and peak level == level_i32.
         let mut active_roots: Vec<u32> = Vec::new();
+        let min_req = if inclusive_min_size {
+            min_size.max(1)
+        } else {
+            min_size.saturating_add(1)
+        };
         for &d in &touched_roots {
             let root = dsu_find(&mut uf_parent, d);
             let ru = root as usize;
-            if uf_size[ru] > min_size && uf_max_lvl[ru] == level_i32 && root_to_fid[ru] == 0 {
+            if uf_size[ru] >= min_req && uf_max_lvl[ru] == level_i32 && root_to_fid[ru] == 0 {
                 root_to_fid[ru] = u32::MAX; // temporary dedup marker
                 active_roots.push(root);
             }
@@ -1793,13 +1901,20 @@ pub fn delineate_flow_paths(
     let min_path_len = 2.0 * cell_size;
     let rain_m_h = options.rain_intensity_cm_h / 100.0;
 
-    let sink_labels = load_or_rasterize_sink_labels(in_sink, &dem_filled)?;
+    let refined_opt = match options.refined_dem {
+        Some(ref ref_path) => {
+            let refined = load_raster::<f64>(ref_path, None)?;
+            validate_same_grid(&dem_filled, &refined, "refined DEM")?;
+            Some(refined)
+        }
+        None => None,
+    };
+    let label_ref_dem = refined_opt.as_ref().unwrap_or(&dem_filled);
+    let sink_labels = load_or_rasterize_sink_labels(in_sink, label_ref_dem)?;
 
     // Optional refined DEM gives true pre-fill catchment area and sink relief volume.
-    let (volumes, cat_areas) = if let Some(ref ref_path) = options.refined_dem {
-        let refined = load_raster::<f64>(ref_path, None)?;
-        validate_same_grid(&dem_filled, &refined, "refined DEM")?;
-        let cats = delineate_catchments_in_memory(&refined, &sink_labels)?;
+    let (volumes, cat_areas) = if let Some(ref refined) = refined_opt {
+        let cats = delineate_catchments_in_memory(refined, &sink_labels)?;
         let cat_map: HashMap<u32, f64> = cats
             .records
             .into_iter()
@@ -1814,7 +1929,7 @@ pub fn delineate_flow_paths(
             }
             let zf = fdata[idx];
             let zr = rdata[idx];
-            if !is_missing(&dem_filled, zf) && !is_missing(&refined, zr) && zf > zr {
+            if !is_missing(&dem_filled, zf) && !is_missing(refined, zr) && zf > zr {
                 *vol_map.entry(sid).or_insert(0.0) += (zf - zr) * cell_area;
             }
         }

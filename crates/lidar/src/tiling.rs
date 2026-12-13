@@ -105,10 +105,10 @@ impl Default for TiledDelineationOptions {
 /// Spatial output and per-tile conditioning options for
 /// [`delineate_depressions_tiled_with_outputs`].
 ///
-/// Note on memory: enabling `write_rasters` allocates full-extent stitched buffers
-/// (`16` bytes/pixel: `i32` ID, `i32` level, `f64` depth) and enabling `write_gpkg` alone
-/// allocates a full-extent `i32` ID buffer (`4` bytes/pixel) to polygonize the mosaic.
-/// When both are `false`, peak DEM memory remains `O(tile_size^2)` per worker tile.
+/// Output GeoTIFFs (`depression_id.tif`, `depression_level.tif`, `depth.tif`) are streamed
+/// directly in bounded 256-row bands from per-band spool files, keeping peak RAM
+/// `O(256 * width)` regardless of raster height. When `write_gpkg` is enabled, polygons are
+/// extracted band-by-band as well.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct TiledOutputOptions {
@@ -208,6 +208,10 @@ const SPOOL_REC_BYTES: usize = 24;
 
 static SPOOL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum number of per-band spool files kept open simultaneously so tall regional DEMs
+/// never exhaust OS file descriptor limits (`RLIMIT_NOFILE`).
+const MAX_OPEN_SPOOL_FILES: usize = 32;
+
 /// Disk-backed per-row-band spool for strictly interior depression pixels, avoiding
 /// full-DEM `StitchedBuffers` RAM allocations during tiled delineation.
 struct RowBandSpool {
@@ -217,14 +221,32 @@ struct RowBandSpool {
     height: usize,
     next_temp_id: u32,
     band_files: Vec<Option<BufWriter<File>>>,
+    written_bands: Vec<bool>,
+    open_order: std::collections::VecDeque<usize>,
 }
 
 impl RowBandSpool {
     fn new(out_dir: &Path, width: usize, height: usize) -> Result<Self> {
+        Self::new_with_seq(out_dir, width, height, &SPOOL_DIR_SEQ)
+    }
+
+    fn new_with_seq(
+        out_dir: &Path,
+        width: usize,
+        height: usize,
+        seq_counter: &AtomicU64,
+    ) -> Result<Self> {
         fs::create_dir_all(out_dir)?;
-        let seq = SPOOL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = out_dir.join(format!(".lidar_tiled_spool_{}_{}", std::process::id(), seq));
-        fs::create_dir_all(&dir)?;
+        let pid = std::process::id();
+        let dir = loop {
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = out_dir.join(format!(".lidar_tiled_spool_{pid}_{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let num_bands = height.div_ceil(STREAM_BAND_ROWS);
         let mut band_files = Vec::with_capacity(num_bands);
         for _ in 0..num_bands {
@@ -237,6 +259,8 @@ impl RowBandSpool {
             height,
             next_temp_id: 1,
             band_files,
+            written_bands: vec![false; num_bands],
+            open_order: std::collections::VecDeque::with_capacity(MAX_OPEN_SPOOL_FILES),
         })
     }
 
@@ -249,9 +273,26 @@ impl RowBandSpool {
             return Ok(());
         }
         if self.band_files[band].is_none() {
-            let f = File::create(self.band_path(band))?;
+            while self.open_order.len() >= MAX_OPEN_SPOOL_FILES {
+                if let Some(evict) = self.open_order.pop_front()
+                    && let Some(mut w) = self.band_files[evict].take()
+                {
+                    w.flush()?;
+                }
+            }
+            let path = self.band_path(band);
+            let f = if self.written_bands[band] {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?
+            } else {
+                File::create(path)?
+            };
             self.band_files[band] = Some(BufWriter::new(f));
+            self.open_order.push_back(band);
         }
+        self.written_bands[band] = true;
         if let Some(w) = self.band_files[band].as_mut() {
             w.write_all(bytes)?;
         }
@@ -263,6 +304,7 @@ impl RowBandSpool {
             w.flush()?;
         }
         self.band_files.clear();
+        self.open_order.clear();
         Ok(())
     }
 }
@@ -981,9 +1023,9 @@ fn merge_and_export_tiled(
                 depth_band.resize(band_pix, 0.0);
             }
 
-            // 1. Replay spooled interior pixels for this row band.
+            // 1. Replay spooled interior pixels written during this run for this row band.
             let bpath = spool.band_path(band);
-            if bpath.exists() {
+            if spool.written_bands[band] && bpath.exists() {
                 let mut reader = BufReader::new(File::open(&bpath)?);
                 let mut leftover = 0usize;
                 loop {
@@ -1806,5 +1848,43 @@ mod tests {
         );
         assert!(matches!(mid_err, Err(Error::Cancelled)));
         assert!(!mid_out.join("depressions_info.csv").exists());
+    }
+
+    #[test]
+    fn row_band_spool_skips_preexisting_dirs_and_bounds_open_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let local_seq = AtomicU64::new(0);
+        // Pre-create seq 0 with a stale band file; RowBandSpool must skip it deterministically.
+        let stale_dir = tmp.path().join(format!(".lidar_tiled_spool_{pid}_0"));
+        fs::create_dir_all(&stale_dir).unwrap();
+        let stale_payload = [0xABu8; SPOOL_REC_BYTES];
+        fs::write(stale_dir.join("band_0.bin"), stale_payload).unwrap();
+
+        let num_bands = MAX_OPEN_SPOOL_FILES + 12;
+        let height = num_bands * STREAM_BAND_ROWS;
+        let mut spool = RowBandSpool::new_with_seq(tmp.path(), 16, height, &local_seq).unwrap();
+        assert_ne!(spool.dir, stale_dir);
+        assert_eq!(
+            fs::read(stale_dir.join("band_0.bin")).unwrap(),
+            stale_payload
+        );
+        assert!(!spool.written_bands[0]);
+
+        // Write across more bands than MAX_OPEN_SPOOL_FILES (including revisiting band 0)
+        // and verify open handle count stays bounded and reopened bands append cleanly.
+        let rec_a = [1u8; SPOOL_REC_BYTES];
+        let rec_b = [2u8; SPOOL_REC_BYTES];
+        for b in 0..num_bands {
+            spool.append_band_bytes(b, &rec_a).unwrap();
+            assert!(spool.open_order.len() <= MAX_OPEN_SPOOL_FILES);
+        }
+        spool.append_band_bytes(0, &rec_b).unwrap();
+        spool.flush_all().unwrap();
+
+        let b0 = fs::read(spool.band_path(0)).unwrap();
+        assert_eq!(b0.len(), 2 * SPOOL_REC_BYTES);
+        assert_eq!(&b0[..SPOOL_REC_BYTES], &rec_a);
+        assert_eq!(&b0[SPOOL_REC_BYTES..], &rec_b);
     }
 }
