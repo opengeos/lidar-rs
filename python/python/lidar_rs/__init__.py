@@ -1793,15 +1793,24 @@ def _check_aux_grid_alignment(
     dem_shape: tuple[int, int] | None = None,
     cell_size: float = 1.0,
 ) -> None:
-    """Validate that an auxiliary spatial input's geotransform and CRS match the DEM when both carry metadata."""
-    _ = (dem_shape, cell_size)
+    """Validate that an auxiliary spatial input's geotransform and CRS match the DEM."""
+    effective_dem_gt = dem_gt
+    if effective_dem_gt is None and dem_shape is not None:
+        effective_dem_gt = (
+            0.0,
+            float(cell_size),
+            0.0,
+            float(dem_shape[0]) * float(cell_size),
+            0.0,
+            -float(cell_size),
+        )
     if (
         aux_gt is not None
-        and dem_gt is not None
-        and not np.allclose(aux_gt, dem_gt, rtol=0.0, atol=1e-6)
+        and effective_dem_gt is not None
+        and not np.allclose(aux_gt, effective_dem_gt, rtol=0.0, atol=1e-6)
     ):
         raise ValueError(
-            f"{name} geotransform {aux_gt} does not match DEM geotransform {dem_gt}"
+            f"{name} geotransform {aux_gt} does not match DEM geotransform {effective_dem_gt}"
         )
     if (
         aux_crs is not None
