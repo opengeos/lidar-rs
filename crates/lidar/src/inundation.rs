@@ -4553,6 +4553,18 @@ pub fn simulate_inundation_advanced(
                 "custom hyetograph must not be empty".into(),
             ));
         }
+        for (i, &(dt, intensity)) in custom.iter().enumerate() {
+            if !dt.is_finite() || dt <= 0.0 {
+                return Err(Error::InvalidArgument(format!(
+                    "custom hyetograph step {i} has invalid dt_h={dt} (must be finite and > 0)"
+                )));
+            }
+            if !intensity.is_finite() || intensity < 0.0 {
+                return Err(Error::InvalidArgument(format!(
+                    "custom hyetograph step {i} has invalid intensity_cm_h={intensity} (must be finite and >= 0)"
+                )));
+            }
+        }
         Some(custom.clone())
     } else {
         options
