@@ -1392,7 +1392,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compute Height Above Nearest Drainage (HAND) relative to a stream mask or D-inf threshold
+    /// Compute Height Above Nearest Drainage (HAND) relative to a stream mask or D8 threshold
     Hand {
         /// Input hydro-conditioned DEM raster
         input: PathBuf,
