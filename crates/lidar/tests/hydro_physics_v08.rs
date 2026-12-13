@@ -373,6 +373,17 @@ fn post_storm_recession_spatial_forcing_and_hierarchical_pool_splitting() {
         peak_wet > initial_wet,
         "expected compound pool to split into >= 2 child pools during recession: initial_wet={initial_wet}, peak_wet={peak_wet}"
     );
+    // Independently integrated drained volume + remaining volume must conserve initial storm-end volume.
+    let initial_vol = rec.curve[0].stored_vol_m3;
+    let vol_err = (rec.total_drained_m3 + rec.remaining_volume_m3 - initial_vol).abs();
+    assert!(
+        vol_err < 1e-3,
+        "recession volume conservation failed: drained={} + rem={} != init={} (err={})",
+        rec.total_drained_m3,
+        rec.remaining_volume_m3,
+        initial_vol,
+        vol_err
+    );
     // Remaining volume must be monotonically non-increasing across the split event.
     for w in rec.curve.windows(2) {
         assert!(

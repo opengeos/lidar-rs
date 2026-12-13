@@ -1225,16 +1225,20 @@ fn simulate_fill_spill_merge_impl(
             sga.delta_theta,
             "spatial_green_ampt.delta_theta",
         )?;
-        for (label, arr) in [
-            ("spatial_green_ampt.ks_cm_h", sga.ks_cm_h),
-            ("spatial_green_ampt.psi_cm", sga.psi_cm),
-            ("spatial_green_ampt.delta_theta", sga.delta_theta),
+        for (label, arr, strict_pos) in [
+            ("spatial_green_ampt.ks_cm_h", sga.ks_cm_h, true),
+            ("spatial_green_ampt.psi_cm", sga.psi_cm, false),
+            ("spatial_green_ampt.delta_theta", sga.delta_theta, true),
         ] {
             let nd = arr.no_data();
             for &v in arr.data() {
-                if v.is_finite() && !v.rd_eq(nd) && v < 0.0 {
+                if v.rd_eq(nd) {
+                    continue;
+                }
+                if !v.is_finite() || (strict_pos && v <= 0.0) || (!strict_pos && v < 0.0) {
+                    let cmp = if strict_pos { "> 0" } else { ">= 0" };
                     return Err(Error::InvalidArgument(format!(
-                        "{label} contains negative value {v}"
+                        "{label} must be finite and {cmp} on valid cells, got {v}"
                     )));
                 }
             }
@@ -2151,7 +2155,6 @@ fn simulate_fill_spill_merge_impl(
         waiting_indices: &mut Vec<usize>,
         t_now: f64,
         in_storm_window: bool,
-        _green_ampt: Option<GreenAmptParams>,
         rem_seg_dt_h: f64,
         num_merge_events: &mut usize,
         fill_time_data: &mut [f64],
@@ -2554,7 +2557,6 @@ fn simulate_fill_spill_merge_impl(
                     &mut waiting_indices,
                     t_cur,
                     in_storm_window,
-                    green_ampt,
                     merge_ga_dt_h,
                     &mut num_merge_events,
                     &mut fill_time_data,
@@ -2795,7 +2797,6 @@ fn simulate_fill_spill_merge_impl(
                     &mut waiting_indices,
                     t_cur,
                     true,
-                    green_ampt,
                     last_storm_seg_dt,
                     &mut num_merge_events,
                     &mut fill_time_data,
@@ -2856,7 +2857,6 @@ fn simulate_fill_spill_merge_impl(
                 &mut waiting_indices,
                 t_cur,
                 true,
-                green_ampt,
                 last_storm_seg_dt,
                 &mut num_merge_events,
                 &mut fill_time_data,
@@ -3960,13 +3960,6 @@ fn hypso_state_at_wse(elevs: &[f64], pref_v: &[f64], cell_area: f64, wse: f64) -
     (vol.max(0.0), wet_cnt)
 }
 
-/// Simulates post-storm vertical drainage and pond recession starting from the storm-end
-/// stored volumes produced by [`simulate_fill_spill_merge_in_memory`].
-///
-/// Over any wet surface area `A_wet(W)`, vertical losses at rate `r = (et_cm_h + seepage_cm_h) / 100`
-/// satisfy `dV/dt = -r * A_wet(W)` while hypsometric storage satisfies `dV/dW = A_wet(W)`,
-/// yielding exact piecewise-analytical stage recession `dW/dt = -r` across every cell's
-/// hypsometric step. A cell at elevation `z < W_0` dries at exact time `(W_0 - z) / r` after
 /// Optional spatially variable evapotranspiration and seepage rate rasters for
 /// [`simulate_post_storm_recession_with_forcing`].
 ///
@@ -3981,9 +3974,14 @@ pub struct RecessionForcing<'a> {
     pub seepage_cm_h: Option<&'a Array2D<f64>>,
 }
 
-/// Simulates post-storm drainage and pond recession of residual depression storage after an
-/// FSM simulation ends, driven by evapotranspiration (`et_cm_h`) and vertical seepage
-/// (`seepage_cm_h`) with hierarchical pool splitting at internal merge saddles.
+/// Simulates post-storm vertical drainage and pond recession starting from the storm-end
+/// stored volumes produced by [`simulate_fill_spill_merge_in_memory`].
+///
+/// Over any wet surface area `A_wet(W)`, vertical losses at rate `r = (et_cm_h + seepage_cm_h) / 100`
+/// satisfy `dV/dt = -r * A_wet(W)` while hypsometric storage satisfies `dV/dW = A_wet(W)`,
+/// yielding exact piecewise-analytical stage recession `dW/dt = -r` across every cell's
+/// hypsometric step. Compound merged pools recursively split at internal merge saddles into
+/// independent child pools as stage drops.
 ///
 /// For uniform scalar rates, this delegates to [`simulate_post_storm_recession_with_forcing`]
 /// with empty spatial forcing. Volume is conserved to machine precision:
@@ -4184,7 +4182,6 @@ pub fn simulate_post_storm_recession_with_forcing(
     }
 
     let mut phases: Vec<RecessionPhase> = Vec::new();
-    let mut initial_total_vol = 0.0f64;
     let mut drained_basin_count = 0usize;
 
     // Recursively build receding phases for a pool starting at `(t_start, w_start)`, splitting
@@ -4423,7 +4420,6 @@ pub fn simulate_post_storm_recession_with_forcing(
         let extra = (v0 - pref_v[pos]).max(0.0);
         let w0 = elevs[pos] + extra / (((pos + 1) as f64) * cell_area);
 
-        initial_total_vol += v0;
         let phase_start = phases.len();
         build_pool_phases(
             b.dep_id,
@@ -4475,15 +4471,29 @@ pub fn simulate_post_storm_recession_with_forcing(
     };
 
     let mut remaining_volume_m3 = 0.0f64;
+    let mut total_drained_m3 = 0.0f64;
     for p in &phases {
-        if let Some((vol, _)) = eval_phase_at(p, max_t)
-            && vol > 1e-12
-        {
-            remaining_volume_m3 += vol;
+        if max_t < p.t_start - 1e-12 {
+            continue;
+        }
+        if p.t_split.is_finite() && max_t >= p.t_split - 1e-12 {
+            let dt = (p.t_split - p.t_start).max(0.0);
+            let v_at_split = if p.rate_m_h <= 0.0 {
+                p.v_start
+            } else {
+                let w_split = p.w_start - p.rate_m_h * dt;
+                hypso_state_at_wse(&p.elevs, &p.pref_v, cell_area, w_split)
+                    .0
+                    .min(p.v_start)
+            };
+            total_drained_m3 += (p.v_start - v_at_split).max(0.0);
+        } else if let Some((vol, _)) = eval_phase_at(p, max_t) {
+            total_drained_m3 += (p.v_start - vol).max(0.0);
+            if vol > 1e-12 {
+                remaining_volume_m3 += vol;
+            }
         }
     }
-    remaining_volume_m3 = remaining_volume_m3.min(initial_total_vol);
-    let total_drained_m3 = (initial_total_vol - remaining_volume_m3).max(0.0);
 
     // Construct strictly increasing sample timestamps combining a uniform grid across
     // `[0, t_horizon]` with exact pool-split and basin drain-completion timestamps.
