@@ -637,6 +637,11 @@ pub(crate) fn run(
                         "--interval must be finite and > 0, got {interval}"
                     )));
                 }
+                if hyetograph.is_none() && (!rain_intensity.is_finite() || rain_intensity <= 0.0) {
+                    return Err(lidar::Error::InvalidArgument(format!(
+                        "--rain-intensity must be finite and > 0, got {rain_intensity}"
+                    )));
+                }
                 if !duration.is_finite() || duration <= 0.0 {
                     return Err(lidar::Error::InvalidArgument(format!(
                         "--duration must be finite and > 0, got {duration}"

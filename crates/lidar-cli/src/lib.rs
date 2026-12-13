@@ -45,7 +45,7 @@ pub(crate) struct Cli {
     /// Suppress informational human-readable output on stdout (errors and --json output still print)
     #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
     quiet: bool,
-    /// Optional cooperative wall-clock limit in seconds for long-running workflows (pipeline, merge-tree, tiled-depressions, classify-artifacts, rating-curves, connectivity-graph)
+    /// Optional cooperative wall-clock limit in seconds for long-running workflows (pipeline, merge-tree, tiled-depressions, classify-artifacts, connectivity-graph)
     #[arg(long = "max-runtime-secs", global = true, value_name = "SECONDS")]
     max_runtime_secs: Option<f64>,
     #[command(subcommand)]
