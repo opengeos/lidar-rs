@@ -1392,7 +1392,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compute Height Above Nearest Drainage (HAND) relative to a stream mask or D-inf threshold
+    /// Compute Height Above Nearest Drainage (HAND) relative to a stream mask or D8 threshold
     Hand {
         /// Input hydro-conditioned DEM raster
         input: PathBuf,
@@ -1401,7 +1401,7 @@ enum Commands {
         /// Optional binary stream mask raster (> 0 = stream cell; overrides --stream-threshold)
         #[arg(long, conflicts_with = "stream_threshold")]
         stream_mask: Option<PathBuf>,
-        /// D-infinity flow accumulation threshold in cells for stream extraction (default 100.0)
+        /// D8 flow accumulation threshold in cells for stream extraction (default 100.0)
         #[arg(long, conflicts_with = "stream_mask")]
         stream_threshold: Option<f64>,
         /// Compress output GeoTIFF with DEFLATE

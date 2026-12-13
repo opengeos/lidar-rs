@@ -127,9 +127,9 @@ Run it right now in your browser with zero installation via the live [WebAssembl
 
 ## Four Interfaces, One Pure-Rust Core
 
-- **[Standalone CLI (`lidar-cli`)](cli.md):** Single static binary for Linux, macOS, and Windows with 41 subcommands (39 without the `download` feature) and JSON output mode.
+- **[Standalone CLI (`lidar-cli`)](cli.md):** Single static binary for Linux, macOS, and Windows with 49 subcommands (47 without the `download` feature) and JSON output mode.
 - **[Rust Library (`lidar`)](rust.md):** Ergonomic in-memory (`Array2D`) and file-based APIs with optional `parallel`, `pointcloud`, `serde`, `download`, `parquet`, `flatgeobuf`, `lerc`, and `tiles` Cargo features.
-- **[Python Package (`lidar-rs`)](python.md):** Drop-in compatibility with `opengeos/lidar` plus NumPy zero-copy array workflows (`pip install lidar-rs`, Python 3.11+).
+- **[Python Package (`lidar-rs`)](python.md):** Drop-in compatibility with `opengeos/lidar` plus in-memory NumPy, xarray, rasterio, GeoPandas, and NetworkX workflows (`pip install lidar-rs`, Python 3.11+).
 - **[WebAssembly (`lidar-wasm`)](javascript.md):** Full browser and Node.js bindings powering the client-side [Playground](playground.md).
 
 ## Citations
