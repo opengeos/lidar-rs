@@ -96,8 +96,13 @@ fn derivatives_reject_degenerate_geotransform_and_scale_foot_crs_consistently() 
 
 #[test]
 fn extract_sink_labels_preserves_zero_elevation_coastal_cells() {
-    // 5x5 coastal sink raster with valid integer elevations 0.0, 1.0, 2.0 and no_data = -9999.0.
-    let mut dem = Array2D::from_vec(5, 5, vec![5.0; 25]).unwrap();
+    // 5x5 coastal sink raster with valid integer elevations 0.0, 1.0, 2.0 matching the DEM
+    // and no_data = -9999.0.
+    let mut dem_data = vec![5.0; 25];
+    dem_data[5 + 2] = 0.0;
+    dem_data[2 * 5 + 2] = 1.0;
+    dem_data[3 * 5 + 2] = 2.0;
+    let mut dem = Array2D::from_vec(5, 5, dem_data).unwrap();
     dem.set_no_data(-9999.0);
     let mut sink_data = vec![-9999.0; 25];
     sink_data[5 + 2] = 0.0;
@@ -113,6 +118,15 @@ fn extract_sink_labels_preserves_zero_elevation_coastal_cells() {
     assert!(l0 > 0, "valid z == 0.0 sink cell must not be dropped");
     assert_eq!(l0, l1);
     assert_eq!(l1, l2);
+
+    // Dense 1..=N label mask with 0 background AND explicit -9999 NoData must preserve
+    // distinct labels 1 and 2 instead of merging across 0 background cells.
+    let mut mask_dem = Array2D::from_vec(4, 1, vec![10.0; 4]).unwrap();
+    mask_dem.set_no_data(-9999.0);
+    let mut mask_sink = Array2D::from_vec(4, 1, vec![1.0, 0.0, 2.0, -9999.0]).unwrap();
+    mask_sink.set_no_data(-9999.0);
+    let mask_labels = extract_sink_labels_from_raster(&mask_dem, &mask_sink).unwrap();
+    assert_eq!(mask_labels, vec![1, 0, 2, 0]);
 }
 
 #[test]

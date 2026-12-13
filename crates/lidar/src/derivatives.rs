@@ -156,11 +156,13 @@ struct DinfCell {
 }
 
 fn validate_raw_geotransform_spacing(gt: &[f64; 6], is_geographic: bool) -> Result<()> {
+    let det = gt[1] * gt[5] - gt[2] * gt[4];
     let valid_affine = gt[1].is_finite()
         && gt[2].is_finite()
         && gt[4].is_finite()
         && gt[5].is_finite()
-        && (gt[1] * gt[5] - gt[2] * gt[4]).abs() > 1e-18;
+        && det.is_finite()
+        && det != 0.0;
     let valid_origin = !is_geographic || (gt[0].is_finite() && gt[3].is_finite());
     if !valid_affine || !valid_origin {
         return Err(Error::InvalidArgument(

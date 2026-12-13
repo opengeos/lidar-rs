@@ -1155,7 +1155,16 @@ fn build_region_merge_tree(
             // Exact storage volume below `node_saddle` from overflow-safe min_z-shifted Welford mean:
             // mean(node_saddle - z) = (node_saddle - min_z) - mean(z - min_z).
             let mean_depth = if nm.n > 0.0 && nm.min_z.is_finite() {
-                ((node_saddle - nm.min_z) - nm.mean_above_min).max(0.0)
+                let span = node_saddle - nm.min_z;
+                if !span.is_finite() || !nm.mean_above_min.is_finite() {
+                    if node_saddle > nm.min_z {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    }
+                } else {
+                    (span - nm.mean_above_min).max(0.0)
+                }
             } else {
                 0.0
             };

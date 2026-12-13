@@ -1811,9 +1811,18 @@ pub fn feature_preserving_smoothing(
                     z_cur
                 };
                 if let Some(max_dz) = max_dz_opt {
-                    z_new = z_new.clamp(z0 - max_dz, z0 + max_dz);
-                }
-                if no_data.is_finite() && z_new.rd_eq(no_data) {
+                    let lo = z0 - max_dz;
+                    let hi = z0 + max_dz;
+                    z_new = z_new.clamp(lo, hi);
+                    if no_data.is_finite() && z_new.rd_eq(no_data) {
+                        let down = z_new.next_down();
+                        z_new = if down >= lo {
+                            down
+                        } else {
+                            z_new.next_up().min(hi)
+                        };
+                    }
+                } else if no_data.is_finite() && z_new.rd_eq(no_data) {
                     z_new = z_new.next_down();
                 }
                 *slot = z_new;

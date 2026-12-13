@@ -162,14 +162,16 @@ pub fn delineate_mounts(
     ];
     let protected_refs: Vec<&Path> = protected_outputs.iter().map(PathBuf::as_path).collect();
     crate::raster_ops::ensure_no_path_collision(in_dem, &protected_refs)?;
-    let dem = load_raster::<f64>(in_dem, None)?;
-    let flipped = flip_dem(&dem, 100.0)?;
-    save_raster(
-        &flipped,
-        &flipped_dem_path,
-        Some("flip_dem(delta=100)"),
-        options.compress,
-    )?;
+    {
+        let dem = load_raster::<f64>(in_dem, None)?;
+        let flipped = flip_dem(&dem, 100.0)?;
+        save_raster(
+            &flipped,
+            &flipped_dem_path,
+            Some("flip_dem(delta=100)"),
+            options.compress,
+        )?;
+    }
 
     let sink_opts = ExtractSinksOptions {
         min_size: options.min_size,

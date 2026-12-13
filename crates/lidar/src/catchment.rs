@@ -359,30 +359,29 @@ pub fn extract_sink_labels_from_raster(
     let is_bg = |v: f64| !v.is_finite() || v.rd_eq(nd) || (zero_is_bg && v == 0.0);
 
     let dem_data = dem.data();
-    let has_explicit_bg = !zero_is_bg
-        && sink_arr
-            .data()
-            .iter()
-            .any(|&v| !v.is_finite() || v.rd_eq(nd));
     let mut all_pos_int = true;
     let mut unique_ids: HashSet<u32> = HashSet::new();
     let mut max_id = 0u32;
     let mut fg_count = 0usize;
     let mut matches_dem_count = 0usize;
+    let mut zero_matches_dem = false;
     for (idx, &v) in sink_arr.data().iter().enumerate() {
         if is_bg(v) {
             continue;
         }
         fg_count += 1;
         let dz = dem_data[idx];
-        if dz.is_finite() && (v - dz).abs() <= 1e-9 {
+        let matches_dem = dz.is_finite() && (v - dz).abs() <= 1e-9;
+        if matches_dem {
             matches_dem_count += 1;
         }
-        // Only treat `0.0` as an implicit label-map background when no explicit NoData
-        // background cells are present (e.g. a 0/1/2 mask stored with NoData = -9999).
-        // When explicit NoData background cells exist (e.g. coastal `sink.tif`), `0.0` is
-        // a valid foreground elevation cell and disqualifies dense label-map mode.
-        if all_pos_int && (v != 0.0 || has_explicit_bg) {
+        if v == 0.0 {
+            if matches_dem {
+                zero_matches_dem = true;
+            }
+            continue;
+        }
+        if all_pos_int {
             if v < 1.0 || v.fract() != 0.0 || v > u32::MAX as f64 {
                 all_pos_int = false;
             } else {
@@ -394,14 +393,16 @@ pub fn extract_sink_labels_from_raster(
             }
         }
     }
-    // Only treat the raster as pre-labeled region IDs when its foreground values form a
-    // dense 1..=N integer sequence (matching `region.tif`) and do not simply mirror the
-    // underlying DEM elevations (e.g. coastal integer elevation bands 1..=K in `sink.tif`).
+    // Only treat the raster as pre-labeled region IDs when its non-zero foreground values
+    // form a dense 1..=N integer sequence (matching `region.tif`), do not simply mirror the
+    // underlying DEM elevations, and do not contain `0.0` cells matching `0.0` DEM elevations
+    // (which indicate coastal elevation sinks rather than 0-valued label background).
     let is_elevation_copy = fg_count > 0 && matches_dem_count == fg_count;
     let is_dense_label_map = all_pos_int
         && !unique_ids.is_empty()
         && max_id as usize == unique_ids.len()
-        && !is_elevation_copy;
+        && !is_elevation_copy
+        && !zero_matches_dem;
     if is_dense_label_map {
         let labels = sink_arr
             .data()
