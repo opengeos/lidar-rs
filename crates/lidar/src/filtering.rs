@@ -1713,6 +1713,9 @@ pub fn feature_preserving_smoothing(
         .enumerate()
         .for_each(smooth_normal_row);
 
+    // Stage 1 raw normals (24 bytes/pixel) are no longer needed once smoothed normals exist.
+    drop(normals);
+
     // Stage 3: Iteratively update cell elevations to match the smoothed normal field.
     const NBR8: [(isize, isize); 8] = [
         (-1, -1),

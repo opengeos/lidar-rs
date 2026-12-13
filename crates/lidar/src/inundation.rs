@@ -3744,6 +3744,38 @@ pub fn run_pipeline_with_control(
         Some("Extracting surface sinks".into()),
     );
     let sinks = extract_sinks_in_memory(&dem, sim_opts.min_size, Topology::D8)?;
+    let dem_width = dem.width();
+    let dem_height = dem.height();
+    let dem_geotransform = dem.geotransform;
+    let dem_projection = dem.projection.clone();
+    // Source DEM and unused `dem_filled` / `region` buffers are no longer needed once sinks
+    // have been extracted; drop them before downstream hierarchy and inundation allocations.
+    drop(dem);
+    let crate::filling::InMemorySinks {
+        dem_filled,
+        dem_refined,
+        dem_diff,
+        region,
+        depth: sink_depth_full,
+        sink,
+        depressions: sink_depressions,
+    } = sinks;
+    let num_sink_regions = sink_depressions.len();
+    drop((dem_filled, dem_diff, region, sink_depressions));
+    let (_, _, _, _, cell_area) = crate::region::safe_crs_metric_basis(
+        &dem_projection,
+        &dem_geotransform,
+        dem_width,
+        dem_height,
+    );
+    let d_nd = sink_depth_full.no_data();
+    let total_storage_m3: f64 = sink_depth_full
+        .data()
+        .iter()
+        .filter(|&&v| v.is_finite() && !v.rd_eq(d_nd) && v > 0.0)
+        .map(|&v| v * cell_area)
+        .sum();
+    let sink_depth = options.save_rasters.then_some(sink_depth_full);
 
     control.check_cancelled()?;
     control.report(
@@ -3756,7 +3788,7 @@ pub fn run_pipeline_with_control(
         match options.delineation_method {
             DelineationMethod::LevelSet => (
                 delineate_depressions_in_memory_with_control(
-                    &sinks.sink,
+                    &sink,
                     sim_opts.min_size,
                     sim_opts.min_depth,
                     sim_opts.interval,
@@ -3774,8 +3806,8 @@ pub fn run_pipeline_with_control(
                     max_rating_curve_points: if options.export_graph { None } else { Some(0) },
                 };
                 let mt = delineate_depressions_merge_tree_with_dem_in_memory_with_control(
-                    &sinks.sink,
-                    &sinks.dem_refined,
+                    &sink,
+                    &dem_refined,
                     &mt_opts,
                     &sub_cancel,
                 )?;
@@ -3801,7 +3833,7 @@ pub fn run_pipeline_with_control(
         Some(p) => Some(load_raster::<f64>(p, None)?),
         None => None,
     };
-    let flowdirs = d8_flow_directions_resolved(&sinks.dem_refined)?;
+    let flowdirs = d8_flow_directions_resolved(&dem_refined)?;
     let (cat_topo, cat_inclusive_min) = match options.delineation_method {
         DelineationMethod::LevelSet => (Topology::D4, false),
         DelineationMethod::MergeTree => (Topology::D8, true),
@@ -3809,7 +3841,7 @@ pub fn run_pipeline_with_control(
     let (catchment_hierarchy, weighted_catchment_hierarchy, catchment_records) =
         if options.routing == RoutingMode::Static && rc_arr.is_some() {
             let w_res = delineate_catchment_hierarchy_weighted_with_flowdirs_mode(
-                &sinks.dem_refined,
+                &dem_refined,
                 &depressions.depression_level,
                 sim_opts.min_size,
                 rc_arr.as_ref(),
@@ -3824,7 +3856,7 @@ pub fn run_pipeline_with_control(
             )
         } else {
             let (ch, recs) = delineate_catchment_hierarchy_with_flowdirs_mode(
-                &sinks.dem_refined,
+                &dem_refined,
                 &depressions.depression_level,
                 sim_opts.min_size,
                 &flowdirs,
@@ -3851,7 +3883,7 @@ pub fn run_pipeline_with_control(
             RoutingMode::Static => {
                 let (ft, _num_sim_regions) =
                     simulate_inundation_with_weighted_catchment_in_memory_with_control(
-                        &sinks.sink,
+                        &sink,
                         &catchment_hierarchy,
                         weighted_catchment_hierarchy.as_ref(),
                         sim_opts,
@@ -3859,7 +3891,7 @@ pub fn run_pipeline_with_control(
                         &sub_cancel,
                     )?;
                 let sp = delineate_spill_flow_paths_with_flowdirs(
-                    &sinks.dem_refined,
+                    &dem_refined,
                     &depressions,
                     &ft,
                     &flowdirs,
@@ -3873,8 +3905,8 @@ pub fn run_pipeline_with_control(
                     ..Default::default()
                 };
                 let fsm = simulate_fill_spill_merge_with_forcing_flowdirs_and_merge_tree(
-                    &sinks.dem_refined,
-                    &sinks.sink,
+                    &dem_refined,
+                    &sink,
                     &depressions,
                     sim_opts,
                     &fsm_forcing,
@@ -3898,7 +3930,7 @@ pub fn run_pipeline_with_control(
             }
         };
     let steps =
-        compute_inundation_step_summaries(&sinks.sink, &fill_time, num_steps, sim_opts.time_step_h);
+        compute_inundation_step_summaries(&sink, &fill_time, num_steps, sim_opts.time_step_h);
 
     control.check_cancelled()?;
     control.report(
@@ -3908,22 +3940,7 @@ pub fn run_pipeline_with_control(
     );
     control.check_cancelled()?;
 
-    let (_, _, _, _, cell_area) = crate::region::safe_crs_metric_basis(
-        &dem.projection,
-        &dem.geotransform,
-        dem.width(),
-        dem.height(),
-    );
-    let d_nd = sinks.depth.no_data();
-    let total_storage_m3: f64 = sinks
-        .depth
-        .data()
-        .iter()
-        .filter(|&&v| v.is_finite() && !v.rd_eq(d_nd) && v > 0.0)
-        .map(|&v| v * cell_area)
-        .sum();
-
-    let runoff_scale = effective_runoff_scale(&sinks.dem_refined, rc_arr.as_ref(), 1.0);
+    let runoff_scale = effective_runoff_scale(&dem_refined, rc_arr.as_ref(), 1.0);
     let eff_rain = sim_opts.rain_intensity_cm_h * runoff_scale;
     let scaled_hyeto: Option<Vec<(f64, f64)>> = options.hyetograph.as_ref().map(|h| {
         h.iter()
@@ -3940,7 +3957,9 @@ pub fn run_pipeline_with_control(
 
     if options.save_rasters {
         let comp = sim_opts.compress;
-        save_raster(&sinks.depth, out_dir.join("depth.tif"), None, comp)?;
+        if let Some(ref depth_arr) = sink_depth {
+            save_raster(depth_arr, out_dir.join("depth.tif"), None, comp)?;
+        }
         save_raster(
             &depressions.depression_id,
             out_dir.join("depression_id.tif"),
@@ -3968,8 +3987,8 @@ pub fn run_pipeline_with_control(
         write_depressions_vector(&depressions.depression_id, &depressions.depressions, &dg)?;
         write_spill_paths_vector(
             &spill_paths,
-            &dem.geotransform,
-            &dem.projection,
+            &dem_geotransform,
+            &dem_projection,
             eff_rain,
             scaled_hyeto.as_deref(),
             &sg,
@@ -3984,7 +4003,7 @@ pub fn run_pipeline_with_control(
         let rc_path = out_dir.join("rating_curves.csv");
         let curves = match precomputed_rating_curves {
             Some(c) => c,
-            None => compute_rating_curves(&sinks.sink, &depressions, sim_opts.interval.abs())?,
+            None => compute_rating_curves(&sink, &depressions, sim_opts.interval.abs())?,
         };
         write_rating_curves_csv(&curves, &rc_path)?;
 
@@ -4019,9 +4038,9 @@ pub fn run_pipeline_with_control(
 
     let result = RunPipelineResult {
         out_dir: out_dir.to_path_buf(),
-        width: dem.width(),
-        height: dem.height(),
-        num_sink_regions: sinks.depressions.len(),
+        width: dem_width,
+        height: dem_height,
+        num_sink_regions,
         num_depressions: depressions.depressions.len(),
         max_level: depressions.max_level,
         total_storage_m3,

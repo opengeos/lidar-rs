@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "parallel")]
@@ -682,7 +683,14 @@ fn make_agent_with_https(timeout_secs: u64, https_only: bool) -> ureq::Agent {
 }
 
 fn make_agent(timeout_secs: u64) -> ureq::Agent {
-    make_agent_with_https(timeout_secs, true)
+    static CACHE: OnceLock<Mutex<HashMap<u64, ureq::Agent>>> = OnceLock::new();
+    let key = timeout_secs.max(5);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| make_agent_with_https(key, true))
+        .clone()
 }
 
 fn make_download_agent_with_https(timeout_secs: u64, https_only: bool) -> ureq::Agent {
@@ -699,10 +707,44 @@ fn make_download_agent_with_https(timeout_secs: u64, https_only: bool) -> ureq::
     build_agent_with_policy(config, https_only)
 }
 
-/// Builds an HTTP agent configured for large streaming file downloads using per-phase timeouts
-/// (connect, response headers, per-read, per-write) instead of a fixed total transfer timeout.
+/// Builds (or reuses from the process cache) an HTTP agent configured for large streaming
+/// file downloads using per-phase timeouts (connect, response headers, per-read, per-write)
+/// instead of a fixed total transfer timeout.
 fn make_download_agent(timeout_secs: u64) -> ureq::Agent {
-    make_download_agent_with_https(timeout_secs, true)
+    static CACHE: OnceLock<Mutex<HashMap<u64, ureq::Agent>>> = OnceLock::new();
+    let key = timeout_secs.max(30);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| make_download_agent_with_https(key, true))
+        .clone()
+}
+
+#[cfg(feature = "parallel")]
+fn arcgis_io_pool() -> Result<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let res = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .thread_name(|i| format!("lidar-arcgis-{i}"))
+            .build()
+            .map_err(|e| format!("failed creating ArcGIS download thread pool: {e}"))
+    });
+    res.as_ref().map_err(|msg| Error::Algorithm(msg.clone()))
+}
+
+#[cfg(feature = "parallel")]
+fn tile_download_pool() -> Result<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let res = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("lidar-tile-dl-{i}"))
+            .build()
+            .map_err(|e| format!("failed creating tile download thread pool: {e}"))
+    });
+    res.as_ref().map_err(|msg| Error::Algorithm(msg.clone()))
 }
 
 #[cfg(test)]
@@ -1591,11 +1633,8 @@ fn fetch_arcgis_paginated(
 
     #[cfg(feature = "parallel")]
     let chunk_results: Result<Vec<Vec<Value>>> = {
-        // Limit concurrency to 6 so federal ArcGIS servers stay responsive
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(6)
-            .build()
-            .map_err(|e| Error::Algorithm(format!("failed creating download thread pool: {e}")))?;
+        // Limit concurrency to 6 via a shared bounded pool so federal ArcGIS servers stay responsive
+        let pool = arcgis_io_pool()?;
         pool.install(|| {
             chunks
                 .par_iter()
@@ -2305,10 +2344,7 @@ fn download_3dep_dem_resolved(
 
     #[cfg(feature = "parallel")]
     let tile_paths: Vec<PathBuf> = {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .map_err(|e| Error::Algorithm(format!("failed creating download thread pool: {e}")))?;
+        let pool = tile_download_pool()?;
         pool.install(|| {
             pairs
                 .par_iter()
