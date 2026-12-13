@@ -159,6 +159,37 @@ fn tiled_remote_cog_rejects_http_and_private_urls() {
     }
 }
 
+#[cfg(feature = "download")]
+#[test]
+fn tiled_remote_cog_wrapper_enforces_case_insensitive_https_and_ssrf() {
+    use lidar::{ExecutionControl, delineate_depressions_tiled_remote_cog_with_control};
+
+    let tmp = tempfile::tempdir().unwrap();
+    for bad_url in [
+        "http://example.com/dem.tif",
+        "HTTP://example.com/dem.tif",
+        "https://127.0.0.1/dem.tif",
+        "HTTPS://169.254.169.254/dem.tif",
+    ] {
+        let err = delineate_depressions_tiled_remote_cog_with_control(
+            bad_url,
+            tmp.path().join("out"),
+            &TiledDelineationOptions::default(),
+            &TiledOutputOptions::default(),
+            &ExecutionControl::default(),
+        );
+        match err {
+            Err(Error::InvalidArgument(msg)) => {
+                assert!(
+                    msg.contains("https://") || msg.contains("public"),
+                    "expected SSRF/https error for {bad_url}, got {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument for {bad_url}, got {other:?}"),
+        }
+    }
+}
+
 #[cfg(all(feature = "download", feature = "pointcloud"))]
 #[test]
 fn remote_copc_tiled_dtm_and_chm_reject_unsafe_urls() {

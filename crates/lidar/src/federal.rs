@@ -3312,15 +3312,6 @@ fn validate_remote_url_public_dns(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Streams only the octree chunks overlapping an Area of Interest from a remote public HTTPS
-/// COPC (`.copc.laz`) or Entwine Point Tile (`ept.json`) dataset using HTTP range requests.
-///
-/// Performs a lexical `https://` check plus a best-effort pre-flight DNS check rejecting literal
-/// or resolved non-public IP addresses, and scopes `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` on the
-/// calling thread so `terrio`'s remote reader refuses cross-origin redirects. Note that `terrio`
-/// resolves hosts independently (no IP pinning across DNS rebinding) and fetches child
-/// `ept-data`/`ept-hierarchy` URLs directly from the manifest; callers exposing this to untrusted
-/// URLs should still enforce egress controls at the network/sandbox layer.
 /// Validates that `url` is a public `https://` URL and that its DNS resolution contains
 /// no loopback, private, link-local, or reserved IP addresses.
 pub(crate) fn validate_remote_https_url_and_dns(url: &str) -> Result<()> {
@@ -3332,6 +3323,15 @@ pub(crate) fn validate_remote_https_url_and_dns(url: &str) -> Result<()> {
     validate_remote_url_public_dns(url)
 }
 
+/// Streams only the octree chunks overlapping an Area of Interest from a remote public HTTPS
+/// COPC (`.copc.laz`) or Entwine Point Tile (`ept.json`) dataset using HTTP range requests.
+///
+/// Performs a lexical `https://` check plus a best-effort pre-flight DNS check rejecting literal
+/// or resolved non-public IP addresses, and scopes `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` on the
+/// calling thread so `terrio`'s remote reader refuses cross-origin redirects. Note that `terrio`
+/// resolves hosts independently (no IP pinning across DNS rebinding) and fetches child
+/// `ept-data`/`ept-hierarchy` URLs directly from the manifest; callers exposing this to untrusted
+/// URLs should still enforce egress controls at the network/sandbox layer.
 #[cfg(feature = "pointcloud")]
 pub fn stream_remote_pointcloud_aoi(
     opts: &EptStreamOptions,

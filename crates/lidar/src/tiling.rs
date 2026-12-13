@@ -1783,7 +1783,10 @@ pub fn delineate_depressions_tiled_remote_cog_with_control(
     outputs: &TiledOutputOptions,
     control: &ExecutionControl,
 ) -> Result<TiledDelineationResult> {
-    if !url.starts_with("https://") {
+    if !url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return Err(Error::InvalidArgument(
             "remote COG URL must start with https://".into(),
         ));

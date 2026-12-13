@@ -956,19 +956,8 @@ fn build_enclosing_layer_inner(
     ))
 }
 
-/// Exports all nested depressions into a unified multi-level vector file with full
-/// untrimmed attribute names.
-///
-/// Single-layer export (`include_enclosing = false`) supports GeoPackage (`.gpkg`),
-/// GeoJSON (`.geojson`), and Shapefile (`.shp`). Two-layer export (`include_enclosing = true`)
-/// writes both `"depressions"` and `"depressions_full"` (containing complete, child-hole-free
-/// enclosing footprint polygons for compound `level >= 2` and leaf `level == 1` depressions)
-/// and requires GeoPackage (`.gpkg`); passing `.geojson`/`.json`/`.shp` with
-/// `include_enclosing = true` returns [`Error::InvalidArgument`] before building any layers.
-///
-/// Complexity note: when `include_enclosing = true`, each compound depression (`level >= 2`)
-/// rasterizes and polygonizes its subtree bounding box, so work scales with the sum of
-/// compound subtree bounding-box areas across hierarchy levels.
+/// Polygonizes `depression_id` once into the primary `"depressions"` layer and, when
+/// `include_enclosing = true`, also builds the child-hole-free `"depressions_full"` layer.
 pub(crate) fn build_depression_layers(
     depression_id: &Array2D<i32>,
     depressions: &[NestedDepression],
@@ -1053,6 +1042,20 @@ pub(crate) fn build_depression_layers(
     Ok((layer, full_layer))
 }
 
+/// Exports all nested depressions into a unified multi-level vector file with full
+/// untrimmed attribute names.
+///
+/// Single-layer export (`include_enclosing = false`) supports GeoPackage (`.gpkg`),
+/// GeoJSON (`.geojson`), Shapefile (`.shp`), and (with feature flags) GeoParquet (`.parquet`)
+/// and FlatGeobuf (`.fgb`). Two-layer export (`include_enclosing = true`) writes both
+/// `"depressions"` and `"depressions_full"` (containing complete, child-hole-free enclosing
+/// footprint polygons for compound `level >= 2` and leaf `level == 1` depressions) and requires
+/// GeoPackage (`.gpkg`); passing `.geojson`/`.json`/`.shp`/`.parquet`/`.fgb` with
+/// `include_enclosing = true` returns [`Error::InvalidArgument`] before building any layers.
+///
+/// Complexity note: when `include_enclosing = true`, each compound depression (`level >= 2`)
+/// rasterizes and polygonizes its subtree bounding box, so work scales with the sum of
+/// compound subtree bounding-box areas across hierarchy levels.
 pub fn write_depressions_vector_with_enclosing(
     depression_id: &Array2D<i32>,
     depressions: &[NestedDepression],
