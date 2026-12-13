@@ -3314,8 +3314,8 @@ fn dispatch(
             }
             if let Some(ref hdir) = hazard_dir {
                 candidate_outputs.push(hdir.join("max_depth.tif"));
-                candidate_outputs.push(hdir.join("max_wse.tif"));
-                candidate_outputs.push(hdir.join("inundation_duration_h.tif"));
+                candidate_outputs.push(hdir.join("wse.tif"));
+                candidate_outputs.push(hdir.join("duration_h.tif"));
             }
             if fsm_recession.is_some() {
                 candidate_outputs.push(out_dir.join("fsm_recession_drain_time.tif"));

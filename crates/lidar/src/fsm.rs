@@ -2992,18 +2992,6 @@ pub fn attenuate_fsm_hydrograph(
     )
 }
 
-/// Applies volume-conserving Nash linear-reservoir travel-time attenuation to an FSM
-/// watershed outlet hydrograph with configurable reservoir count and recession tail.
-///
-/// For `num_reservoirs == 1`, each uniform bin `[t_k, t_k + dt_h]` integrates the linear
-/// reservoir ODE analytically against exact bin inflow volume. For `num_reservoirs > 1`,
-/// reservoirs are routed sequentially with piecewise-constant bin-averaged coupling
-/// between stages, guaranteeing strict non-negativity, unconditional stability, and exact
-/// conservation of total outflow volume (`integrate_fsm_hydrograph_m3`) across all `dt_h > 0`
-/// while converging to the continuous Nash cascade as `dt_h -> 0`.
-///
-/// Returns [`Error::InvalidArgument`] if the required number of bins exceeds
-/// `200_000` (e.g., for very small `dt_h` relative to storm duration and recession tail).
 const MAX_ATTENUATION_RESERVOIRS: usize = 64;
 
 /// Validates Nash linear-reservoir attenuation options (optionally preflight-checking
@@ -3052,6 +3040,19 @@ pub(crate) fn validate_attenuation_options(
     Ok(())
 }
 
+/// Applies volume-conserving Nash linear-reservoir travel-time attenuation to an FSM
+/// watershed outlet hydrograph with configurable reservoir count and recession tail.
+///
+/// For `num_reservoirs == 1`, each uniform bin `[t_k, t_k + dt_h]` integrates the linear
+/// reservoir ODE analytically against exact bin inflow volume. For `num_reservoirs > 1`,
+/// reservoirs are routed sequentially with piecewise-constant bin-averaged coupling
+/// between stages, guaranteeing strict non-negativity, unconditional stability, and exact
+/// conservation of total outflow volume (`integrate_fsm_hydrograph_m3`) across all `dt_h > 0`
+/// while converging to the continuous Nash cascade as `dt_h -> 0`.
+///
+/// Returns [`Error::InvalidArgument`] if `num_reservoirs` is outside `1..=64` or if the
+/// required number of bins exceeds `200_000` (e.g., for very small `dt_h` relative to storm
+/// duration and recession tail).
 pub fn attenuate_fsm_hydrograph_with_options(
     hydrograph: &[FsmHydrographPoint],
     options: &SpillAttenuationOptions,
