@@ -4379,35 +4379,35 @@ fn depressions_to_wkb<'py>(
             .get_item("id")?
             .ok_or_else(|| PyValueError::new_err("depression dict missing required key 'id'"))?
             .extract()?;
-        let level: u32 = dict_get_or(&d, "level", 1u32)?;
-        let children_ids: Vec<u32> = dict_get_or(&d, "children_ids", Vec::new())?;
-        let parent_id: u32 = dict_get_or(&d, "parent_id", 0u32)?;
-        let region_id: u32 = dict_get_or(&d, "region_id", 0u32)?;
+        let level: u32 = dict_get_or(d, "level", 1u32)?;
+        let children_ids: Vec<u32> = dict_get_or(d, "children_ids", Vec::new())?;
+        let parent_id: u32 = dict_get_or(d, "parent_id", 0u32)?;
+        let region_id: u32 = dict_get_or(d, "region_id", 0u32)?;
         rust_deps.push(NestedDepression {
             id,
             level,
-            count: dict_get_or(&d, "count", 0usize)?,
-            area: dict_get_or(&d, "area", 0.0f64)?,
-            volume: dict_get_or(&d, "volume", 0.0f64)?,
-            avg_depth: dict_get_or(&d, "avg_depth", 0.0f64)?,
-            max_depth: dict_get_or(&d, "max_depth", 0.0f64)?,
-            min_elev: dict_get_or(&d, "min_elev", 0.0f64)?,
-            max_elev: dict_get_or(&d, "max_elev", 0.0f64)?,
+            count: dict_get_or(d, "count", 0usize)?,
+            area: dict_get_or(d, "area", 0.0f64)?,
+            volume: dict_get_or(d, "volume", 0.0f64)?,
+            avg_depth: dict_get_or(d, "avg_depth", 0.0f64)?,
+            max_depth: dict_get_or(d, "max_depth", 0.0f64)?,
+            min_elev: dict_get_or(d, "min_elev", 0.0f64)?,
+            max_elev: dict_get_or(d, "max_elev", 0.0f64)?,
             children_ids,
             region_id,
-            perimeter: dict_get_or(&d, "perimeter", 0.0f64)?,
-            major_axis: dict_get_or(&d, "major_axis", 0.0f64)?,
-            minor_axis: dict_get_or(&d, "minor_axis", 0.0f64)?,
-            elongatedness: dict_get_or(&d, "elongatedness", 0.0f64)?,
-            eccentricity: dict_get_or(&d, "eccentricity", 0.0f64)?,
-            orientation: dict_get_or(&d, "orientation", 0.0f64)?,
-            area_bbox_ratio: dict_get_or(&d, "area_bbox_ratio", 0.0f64)?,
+            perimeter: dict_get_or(d, "perimeter", 0.0f64)?,
+            major_axis: dict_get_or(d, "major_axis", 0.0f64)?,
+            minor_axis: dict_get_or(d, "minor_axis", 0.0f64)?,
+            elongatedness: dict_get_or(d, "elongatedness", 0.0f64)?,
+            eccentricity: dict_get_or(d, "eccentricity", 0.0f64)?,
+            orientation: dict_get_or(d, "orientation", 0.0f64)?,
+            area_bbox_ratio: dict_get_or(d, "area_bbox_ratio", 0.0f64)?,
             parent_id,
-            circularity: dict_get_or(&d, "circularity", 0.0f64)?,
-            depth_diam_ratio: dict_get_or(&d, "depth_diam_ratio", 0.0f64)?,
-            hypsometric_integral: dict_get_or(&d, "hypsometric_integral", 0.0f64)?,
-            rim_slope_deg: dict_get_or(&d, "rim_slope_deg", 0.0f64)?,
-            artifact_flag: dict_get_or(&d, "artifact_flag", false)?,
+            circularity: dict_get_or(d, "circularity", 0.0f64)?,
+            depth_diam_ratio: dict_get_or(d, "depth_diam_ratio", 0.0f64)?,
+            hypsometric_integral: dict_get_or(d, "hypsometric_integral", 0.0f64)?,
+            rim_slope_deg: dict_get_or(d, "rim_slope_deg", 0.0f64)?,
+            artifact_flag: dict_get_or(d, "artifact_flag", false)?,
         });
     }
     let wkb_pairs = py

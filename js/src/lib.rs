@@ -95,7 +95,9 @@ fn make_js_execution_control(on_progress: Option<js_sys::Function>) -> Execution
                 func,
                 cancel: cancel.clone(),
             });
-            ExecutionControl::new().with_progress(cb).with_cancel(cancel)
+            ExecutionControl::new()
+                .with_progress(cb)
+                .with_cancel(cancel)
         }
         None => ExecutionControl::default(),
     }
@@ -1856,8 +1858,8 @@ pub fn simulate_inundation_advanced(
         ..Default::default()
     };
     let control = make_js_execution_control(on_progress);
-    let pipe = run_full_pipeline_in_memory_with_control(&raw_dem, &opts, &control)
-        .map_err(to_js_err)?;
+    let pipe =
+        run_full_pipeline_in_memory_with_control(&raw_dem, &opts, &control).map_err(to_js_err)?;
 
     let rating_curves_json = serde_json::to_string(&pipe.rating_curves).map_err(to_js_err)?;
     let rating_curves_csv = rating_curves_to_csv_string(&pipe.rating_curves);
