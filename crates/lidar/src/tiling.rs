@@ -39,7 +39,9 @@ use richdem::{Array2D, DemNum, Topology, dataset_to_dynamic, load_raster};
 use serde::{Deserialize, Serialize};
 use terrio::crs::SpatialRef;
 use terrio::raster::RasterData;
-use terrio::{DataType, GeoTiffWriter, Raster, RasterDataset, RasterWriteOptions};
+use terrio::{
+    DataType, GeoTiffWriter, Raster, RasterDataset, RasterWriteOptions, VectorWriteOptions,
+};
 
 use crate::conditioning::{BreachOptions, breach_depressions, validate_breach_options};
 use crate::error::{Error, Result};
@@ -47,8 +49,8 @@ use crate::filling::extract_sinks_in_memory;
 use crate::filtering::median_filter;
 use crate::progress::ExecutionControl;
 use crate::slicing::{
-    DelineationMethod, NestedDepression, delineate_depressions_in_memory, write_depressions_csv,
-    write_depressions_vector_with_enclosing,
+    DelineationMethod, NestedDepression, build_depression_layers, delineate_depressions_in_memory,
+    write_depressions_csv,
 };
 
 #[cfg(test)]
@@ -107,8 +109,10 @@ impl Default for TiledDelineationOptions {
 ///
 /// Output GeoTIFFs (`depression_id.tif`, `depression_level.tif`, `depth.tif`) are streamed
 /// directly in bounded 256-row bands from per-band spool files, keeping peak RAM
-/// `O(256 * width)` regardless of raster height. When `write_gpkg` is enabled, polygons are
-/// extracted band-by-band as well.
+/// `O(256 * width)` regardless of raster height (with optional Cloud Optimized GeoTIFF
+/// conversion when `cog = true`). When any vector output (`write_gpkg`, `write_parquet`, or
+/// `write_fgb`) is enabled, the `i32` depression-ID raster is assembled once for polygonization
+/// and exported to every requested vector format.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct TiledOutputOptions {
@@ -128,6 +132,18 @@ pub struct TiledOutputOptions {
     pub breach: Option<BreachOptions>,
     /// Apply DEFLATE compression to stitched GeoTIFF outputs (default `true`).
     pub compress: bool,
+    /// Emit Cloud Optimized GeoTIFFs (tiled layout + overviews) for stitched raster outputs
+    /// when `write_rasters = true` (default `false`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cog: bool,
+    /// Stitch and write cloud-native GeoParquet `depressions.parquet` into `out_dir`
+    /// (default `false`; requires the `parquet` crate feature).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub write_parquet: bool,
+    /// Stitch and write cloud-native FlatGeobuf `depressions.fgb` into `out_dir`
+    /// (default `false`; requires the `flatgeobuf` crate feature).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub write_fgb: bool,
 }
 
 impl Default for TiledOutputOptions {
@@ -137,7 +153,20 @@ impl Default for TiledOutputOptions {
             write_gpkg: false,
             breach: None,
             compress: true,
+            cog: false,
+            write_parquet: false,
+            write_fgb: false,
         }
+    }
+}
+
+impl TiledOutputOptions {
+    fn wants_vectors(&self) -> bool {
+        self.write_gpkg || self.write_parquet || self.write_fgb
+    }
+
+    fn needs_spatial_spool(&self) -> bool {
+        self.write_rasters || self.wants_vectors()
     }
 }
 
@@ -166,6 +195,12 @@ pub struct TiledDelineationResult {
     /// Optional path to stitched `depressions.gpkg` when `write_gpkg = true`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub gpkg_path: Option<PathBuf>,
+    /// Optional path to stitched `depressions.parquet` when `write_parquet = true`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub parquet_path: Option<PathBuf>,
+    /// Optional path to stitched `depressions.fgb` when `write_fgb = true`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fgb_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -945,6 +980,8 @@ fn merge_and_export_tiled(
     let mut depression_level_tif = None;
     let mut depth_tif = None;
     let mut gpkg_path = None;
+    let mut parquet_path = None;
+    let mut fgb_path = None;
 
     if let Some(mut spool) = spool_opt.take() {
         spool.flush_all()?;
@@ -955,46 +992,75 @@ fn merge_and_export_tiled(
             ..Default::default()
         };
 
+        let cog_stage_suffix = if outputs.cog {
+            Some(format!(
+                ".stage-{}-{}.tif",
+                std::process::id(),
+                SPOOL_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        } else {
+            None
+        };
+        let target_path = |final_name: &str| -> (PathBuf, PathBuf) {
+            let final_p = out_dir.join(final_name);
+            if let Some(ref suf) = cog_stage_suffix {
+                let stem = final_name.trim_end_matches(".tif");
+                (out_dir.join(format!("{stem}{suf}")), final_p)
+            } else {
+                (final_p.clone(), final_p)
+            }
+        };
+
+        let mut cog_conversions: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut id_writer = if outputs.write_rasters {
-            let p = out_dir.join("depression_id.tif");
-            let p_str = p.to_str().ok_or_else(|| {
-                Error::InvalidArgument(format!("non-UTF-8 path: {}", p.display()))
+            let (write_p, final_p) = target_path("depression_id.tif");
+            let p_str = write_p.to_str().ok_or_else(|| {
+                Error::InvalidArgument(format!("non-UTF-8 path: {}", write_p.display()))
             })?;
             let header = build_streaming_header(meta, DataType::I32, 0.0)?;
             let w = GeoTiffWriter::create(p_str, &header, &write_opts)?;
-            depression_id_tif = Some(p);
+            if outputs.cog {
+                cog_conversions.push((write_p, final_p.clone()));
+            }
+            depression_id_tif = Some(final_p);
             Some(w)
         } else {
             None
         };
         let mut lvl_writer = if outputs.write_rasters {
-            let p = out_dir.join("depression_level.tif");
-            let p_str = p.to_str().ok_or_else(|| {
-                Error::InvalidArgument(format!("non-UTF-8 path: {}", p.display()))
+            let (write_p, final_p) = target_path("depression_level.tif");
+            let p_str = write_p.to_str().ok_or_else(|| {
+                Error::InvalidArgument(format!("non-UTF-8 path: {}", write_p.display()))
             })?;
             let header = build_streaming_header(meta, DataType::I32, 0.0)?;
             let w = GeoTiffWriter::create(p_str, &header, &write_opts)?;
-            depression_level_tif = Some(p);
+            if outputs.cog {
+                cog_conversions.push((write_p, final_p.clone()));
+            }
+            depression_level_tif = Some(final_p);
             Some(w)
         } else {
             None
         };
         let mut depth_writer = if outputs.write_rasters {
-            let p = out_dir.join("depth.tif");
-            let p_str = p.to_str().ok_or_else(|| {
-                Error::InvalidArgument(format!("non-UTF-8 path: {}", p.display()))
+            let (write_p, final_p) = target_path("depth.tif");
+            let p_str = write_p.to_str().ok_or_else(|| {
+                Error::InvalidArgument(format!("non-UTF-8 path: {}", write_p.display()))
             })?;
             let header = build_streaming_header(meta, DataType::F64, 0.0)?;
             let w = GeoTiffWriter::create(p_str, &header, &write_opts)?;
-            depth_tif = Some(p);
+            if outputs.cog {
+                cog_conversions.push((write_p, final_p.clone()));
+            }
+            depth_tif = Some(final_p);
             Some(w)
         } else {
             None
         };
 
-        // Only allocate full-extent `id` vector when GeoPackage polygonization is requested;
+        // Only allocate full-extent `id` vector when vector polygonization is requested;
         // `lvl` and `depth` are always streamed band-by-band without full-DEM RAM buffers.
-        let mut full_id_for_gpkg: Option<Vec<i32>> = if outputs.write_gpkg {
+        let mut full_id_for_vectors: Option<Vec<i32>> = if outputs.wants_vectors() {
             let n_pix = width.checked_mul(height).ok_or_else(|| {
                 Error::DimensionMismatch(format!("raster dimensions overflow ({width}x{height})"))
             })?;
@@ -1077,8 +1143,8 @@ fn merge_and_export_tiled(
                 }
             }
 
-            // 3. Copy band into `full_id_for_gpkg` if GPKG polygonization was requested.
-            if let Some(ref mut full_id) = full_id_for_gpkg {
+            // 3. Copy band into `full_id_for_vectors` if vector polygonization was requested.
+            if let Some(ref mut full_id) = full_id_for_vectors {
                 let dst_start = r0 * width;
                 full_id[dst_start..dst_start + band_pix].copy_from_slice(&id_band);
             }
@@ -1120,14 +1186,71 @@ fn merge_and_export_tiled(
             w.finish()?;
         }
 
-        if let Some(full_id) = full_id_for_gpkg {
+        for (stage_p, final_p) in &cog_conversions {
+            let conv_res = crate::raster_ops::image_to_cog(
+                stage_p,
+                final_p,
+                if outputs.compress {
+                    Some("DEFLATE")
+                } else {
+                    Some("NONE")
+                },
+            );
+            let _ = fs::remove_file(stage_p);
+            conv_res?;
+        }
+
+        if let Some(full_id) = full_id_for_vectors {
             let mut id_arr = Array2D::from_vec(width, height, full_id)?;
             id_arr.geotransform = meta.geotransform;
             id_arr.projection = meta.projection.clone();
             id_arr.set_no_data(0);
-            let gp = out_dir.join("depressions.gpkg");
-            write_depressions_vector_with_enclosing(&id_arr, &merged, &gp, true)?;
-            gpkg_path = Some(gp);
+            let (dep_layer, full_layer) =
+                build_depression_layers(&id_arr, &merged, outputs.write_gpkg)?;
+            if outputs.write_gpkg {
+                let gp = out_dir.join("depressions.gpkg");
+                let gp_str = gp.to_str().ok_or_else(|| {
+                    Error::InvalidArgument(format!("non-UTF-8 path: {}", gp.display()))
+                })?;
+                if let Some(fl) = full_layer {
+                    terrio::write_vector(
+                        &[dep_layer.clone(), fl],
+                        gp_str,
+                        &VectorWriteOptions::default(),
+                    )?;
+                } else {
+                    terrio::write_vector(
+                        std::slice::from_ref(&dep_layer),
+                        gp_str,
+                        &VectorWriteOptions::default(),
+                    )?;
+                }
+                gpkg_path = Some(gp);
+            }
+            if outputs.write_parquet {
+                let pq = out_dir.join("depressions.parquet");
+                let pq_str = pq.to_str().ok_or_else(|| {
+                    Error::InvalidArgument(format!("non-UTF-8 path: {}", pq.display()))
+                })?;
+                terrio::write_vector(
+                    std::slice::from_ref(&dep_layer),
+                    pq_str,
+                    &VectorWriteOptions::default(),
+                )?;
+                parquet_path = Some(pq);
+            }
+            if outputs.write_fgb {
+                let fgb = out_dir.join("depressions.fgb");
+                let fgb_str = fgb.to_str().ok_or_else(|| {
+                    Error::InvalidArgument(format!("non-UTF-8 path: {}", fgb.display()))
+                })?;
+                terrio::write_vector(
+                    std::slice::from_ref(&dep_layer),
+                    fgb_str,
+                    &VectorWriteOptions::default(),
+                )?;
+                fgb_path = Some(fgb);
+            }
         }
         // `spool` drops here and cleans up its temporary band directory.
     }
@@ -1141,6 +1264,8 @@ fn merge_and_export_tiled(
         depression_level_tif,
         depth_tif,
         gpkg_path,
+        parquet_path,
+        fgb_path,
     })
 }
 
@@ -1189,7 +1314,7 @@ fn run_tiled_in_memory<T: DemNum>(
             meta.width, meta.height
         ))
     })?;
-    let need_spatial = outputs.write_rasters || outputs.write_gpkg;
+    let need_spatial = outputs.needs_spatial_spool();
     let spool_mtx = if need_spatial {
         Some(Mutex::new(RowBandSpool::new(
             out_dir,
@@ -1295,6 +1420,18 @@ fn validate_tiled_options(
     if let Some(ref breach_opts) = outputs.breach {
         validate_breach_options(breach_opts)?;
     }
+    #[cfg(not(feature = "parquet"))]
+    if outputs.write_parquet {
+        return Err(Error::InvalidArgument(
+            "write_parquet = true requires the 'parquet' crate feature".into(),
+        ));
+    }
+    #[cfg(not(feature = "flatgeobuf"))]
+    if outputs.write_fgb {
+        return Err(Error::InvalidArgument(
+            "write_fgb = true requires the 'flatgeobuf' crate feature".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1367,6 +1504,8 @@ pub fn delineate_depressions_tiled_with_control(
     let lvl_path = out_dir.join("depression_level.tif");
     let depth_path = out_dir.join("depth.tif");
     let gpkg_path = out_dir.join("depressions.gpkg");
+    let parquet_path = out_dir.join("depressions.parquet");
+    let fgb_path = out_dir.join("depressions.fgb");
     let mut out_paths: Vec<&Path> = vec![csv_path.as_path()];
     if outputs.write_rasters {
         out_paths.push(id_path.as_path());
@@ -1376,12 +1515,43 @@ pub fn delineate_depressions_tiled_with_control(
     if outputs.write_gpkg {
         out_paths.push(gpkg_path.as_path());
     }
-    crate::raster_ops::ensure_no_path_collision(in_dem, &out_paths)?;
+    if outputs.write_parquet {
+        out_paths.push(parquet_path.as_path());
+    }
+    if outputs.write_fgb {
+        out_paths.push(fgb_path.as_path());
+    }
+
+    let is_remote_url = in_dem
+        .to_str()
+        .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"));
+    if is_remote_url {
+        let url_str = in_dem.to_str().unwrap_or_default();
+        if url_str.starts_with("http://") {
+            return Err(Error::InvalidArgument(
+                "remote COG URLs must use https://".into(),
+            ));
+        }
+        #[cfg(not(all(feature = "download", not(target_arch = "wasm32"))))]
+        {
+            return Err(Error::InvalidArgument(
+                "remote COG tiled delineation requires the 'download' crate feature".into(),
+            ));
+        }
+        #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+        {
+            crate::federal::validate_remote_https_url_and_dns(url_str)?;
+        }
+    } else {
+        crate::raster_ops::ensure_no_path_collision(in_dem, &out_paths)?;
+    }
     control.check_cancelled()?;
     std::fs::create_dir_all(out_dir)?;
-    // Recheck collisions after `out_dir` exists so non-canonical paths like
-    // `<new_dir>/../dem.tif` resolve via canonicalization before any writes.
-    crate::raster_ops::ensure_no_path_collision(in_dem, &out_paths)?;
+    if !is_remote_url {
+        // Recheck collisions after `out_dir` exists so non-canonical paths like
+        // `<new_dir>/../dem.tif` resolve via canonicalization before any writes.
+        crate::raster_ops::ensure_no_path_collision(in_dem, &out_paths)?;
+    }
 
     // Out-of-core windowed path via `terrio::open_raster_lazy`:
     // - If `open_raster_lazy` succeeds AND `lazy.reads_by_window()` is true, read each padded
@@ -1389,10 +1559,19 @@ pub fn delineate_depressions_tiled_with_control(
     // - If `open_raster_lazy` succeeds AND `!lazy.reads_by_window()` (e.g., whole-file drivers
     //   such as `.xyz` or in-memory formats), fall through to one shared in-memory load rather
     //   than re-decoding the entire file once per tile.
-    // - If `open_raster_lazy` fails on a GeoTIFF/COG extension, propagate the error explicitly
-    //   instead of silently loading a large GeoTIFF into RAM; fall back cleanly for other formats.
+    // - If `open_raster_lazy` fails on a GeoTIFF/COG extension or remote URL, propagate the error
+    //   explicitly instead of silently loading a large GeoTIFF into RAM; fall back cleanly for
+    //   other local formats.
     if let Some(p_str) = in_dem.to_str() {
-        match terrio::open_raster_lazy(p_str) {
+        let open_lazy = |src: &str| {
+            let mut thread_opts = terrio::config::ThreadOptions::default();
+            if is_remote_url {
+                thread_opts.insert("TERRIO_HTTP_FOLLOW_CROSS_ORIGIN".into(), Some("NO".into()));
+            }
+            let _scope = thread_opts.enter();
+            terrio::open_raster_lazy(src)
+        };
+        match open_lazy(p_str) {
             #[allow(unused_mut)]
             Ok(mut lazy) if lazy.reads_by_window() => {
                 let width = lazy.width();
@@ -1414,7 +1593,7 @@ pub fn delineate_depressions_tiled_with_control(
                         meta.width, meta.height
                     ))
                 })?;
-                let need_spatial = outputs.write_rasters || outputs.write_gpkg;
+                let need_spatial = outputs.needs_spatial_spool();
                 let spool_mtx = if need_spatial {
                     Some(Mutex::new(RowBandSpool::new(
                         out_dir,
@@ -1439,7 +1618,7 @@ pub fn delineate_depressions_tiled_with_control(
                 let per_tile: Vec<Vec<TileRegionOutput>> = windows
                     .into_par_iter()
                     .map_init(
-                        || terrio::open_raster_lazy(p_str).map_err(|e| e.to_string()),
+                        || open_lazy(p_str).map_err(|e| e.to_string()),
                         |lazy_res, win| -> Result<Vec<TileRegionOutput>> {
                             control.check_cancelled()?;
                             let lazy = match lazy_res {
@@ -1450,7 +1629,16 @@ pub fn delineate_depressions_tiled_with_control(
                                     )));
                                 }
                             };
+                            let mut thread_opts = terrio::config::ThreadOptions::default();
+                            if is_remote_url {
+                                thread_opts.insert(
+                                    "TERRIO_HTTP_FOLLOW_CROSS_ORIGIN".into(),
+                                    Some("NO".into()),
+                                );
+                            }
+                            let _scope = thread_opts.enter();
                             let tile = read_tile_window_with_lazy(lazy, p_str, &meta, win)?;
+                            drop(_scope);
                             let res = process_one_tile(
                                 tile,
                                 win,
@@ -1472,7 +1660,16 @@ pub fn delineate_depressions_tiled_with_control(
                     .into_iter()
                     .map(|win| -> Result<Vec<TileRegionOutput>> {
                         control.check_cancelled()?;
+                        let mut thread_opts = terrio::config::ThreadOptions::default();
+                        if is_remote_url {
+                            thread_opts.insert(
+                                "TERRIO_HTTP_FOLLOW_CROSS_ORIGIN".into(),
+                                Some("NO".into()),
+                            );
+                        }
+                        let _scope = thread_opts.enter();
                         let tile = read_tile_window_with_lazy(&mut lazy, p_str, &meta, win)?;
+                        drop(_scope);
                         let res = process_one_tile(
                             tile,
                             win,
@@ -1508,10 +1705,15 @@ pub fn delineate_depressions_tiled_with_control(
                 control.report("complete", 1.0, Some("Tiled delineation complete".into()));
                 return Ok(res);
             }
+            Ok(_) if is_remote_url => {
+                return Err(Error::InvalidArgument(format!(
+                    "remote raster '{p_str}' does not support windowed HTTP range reads"
+                )));
+            }
             Ok(_) => {
                 // Driver does not read by window; fall through to one shared in-memory load.
             }
-            Err(err) if is_geotiff_extension(in_dem) => {
+            Err(err) if is_remote_url || is_geotiff_extension(in_dem) => {
                 return Err(err.into());
             }
             Err(_) => {
@@ -1529,6 +1731,45 @@ pub fn delineate_depressions_tiled_with_control(
         let dem = load_raster::<f64>(in_dem, None)?;
         run_tiled_in_memory(&dem, out_dir, options, outputs, control)
     }
+}
+
+/// Runs tiled depression delineation directly against a remote Cloud Optimized GeoTIFF
+/// (`https://...`) via windowed HTTP range requests without downloading the full raster.
+///
+/// Validates `url` as a public `https://` URL before issuing requests and restricts
+/// cross-origin redirects (`TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO`).
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+pub fn delineate_depressions_tiled_remote_cog(
+    url: &str,
+    out_dir: impl AsRef<Path>,
+    options: &TiledDelineationOptions,
+    outputs: &TiledOutputOptions,
+) -> Result<TiledDelineationResult> {
+    delineate_depressions_tiled_remote_cog_with_control(
+        url,
+        out_dir,
+        options,
+        outputs,
+        &ExecutionControl::default(),
+    )
+}
+
+/// Runs [`delineate_depressions_tiled_remote_cog`] with progress reporting and cooperative
+/// cancellation via [`ExecutionControl`].
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+pub fn delineate_depressions_tiled_remote_cog_with_control(
+    url: &str,
+    out_dir: impl AsRef<Path>,
+    options: &TiledDelineationOptions,
+    outputs: &TiledOutputOptions,
+    control: &ExecutionControl,
+) -> Result<TiledDelineationResult> {
+    if !url.starts_with("https://") {
+        return Err(Error::InvalidArgument(
+            "remote COG URL must start with https://".into(),
+        ));
+    }
+    delineate_depressions_tiled_with_control(Path::new(url), out_dir, options, outputs, control)
 }
 
 /// Loads a DEM raster using `f32` storage internally (halving RAM footprint on large
@@ -1673,6 +1914,7 @@ mod tests {
             write_gpkg: false,
             breach: None,
             compress: false,
+            ..Default::default()
         };
         let lazy_res = delineate_depressions_tiled_with_outputs(
             &tif,

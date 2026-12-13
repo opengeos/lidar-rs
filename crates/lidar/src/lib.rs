@@ -100,7 +100,8 @@ pub use federal::{
     not(target_arch = "wasm32")
 ))]
 pub use federal::{
-    EptStreamOptions, stream_remote_pointcloud_aoi, stream_remote_pointcloud_to_file,
+    EptStreamOptions, lidar_to_chm_tiled_remote_aoi, lidar_to_dtm_tiled_remote_aoi,
+    stream_remote_pointcloud_aoi, stream_remote_pointcloud_to_file,
 };
 pub use filling::{
     ExtractSinksOptions, ExtractSinksResult, InMemorySinks, SinkDepression, extract_sinks,
@@ -195,6 +196,10 @@ pub use tiling::{
     TiledDelineationOptions, TiledDelineationResult, TiledOutputOptions,
     delineate_depressions_tiled, delineate_depressions_tiled_with_control,
     delineate_depressions_tiled_with_outputs, load_dem_f32,
+};
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+pub use tiling::{
+    delineate_depressions_tiled_remote_cog, delineate_depressions_tiled_remote_cog_with_control,
 };
 
 /// Re-exports from `richdem` (`Array2D`, `Topology`, `load_raster`, `save_raster`).

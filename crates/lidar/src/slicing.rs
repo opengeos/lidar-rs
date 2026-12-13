@@ -969,34 +969,11 @@ fn build_enclosing_layer_inner(
 /// Complexity note: when `include_enclosing = true`, each compound depression (`level >= 2`)
 /// rasterizes and polygonizes its subtree bounding box, so work scales with the sum of
 /// compound subtree bounding-box areas across hierarchy levels.
-pub fn write_depressions_vector_with_enclosing(
+pub(crate) fn build_depression_layers(
     depression_id: &Array2D<i32>,
     depressions: &[NestedDepression],
-    out_path: impl AsRef<Path>,
     include_enclosing: bool,
-) -> Result<()> {
-    let out_path = out_path.as_ref();
-    if include_enclosing {
-        let ext = out_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        if matches!(ext.as_deref(), Some("geojson" | "json" | "shp")) {
-            return Err(Error::InvalidArgument(format!(
-                "two-layer export (include_enclosing = true) requires GeoPackage (.gpkg), got '{}'",
-                out_path.display()
-            )));
-        }
-    }
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let out_str = out_path
-        .to_str()
-        .ok_or_else(|| Error::InvalidArgument(format!("non-UTF-8 path: {}", out_path.display())))?;
-
+) -> Result<(Layer, Option<Layer>)> {
     let ds = array2d_to_dataset(depression_id)?;
     let poly_layer = terrio_polygonize(
         &ds,
@@ -1062,15 +1039,54 @@ pub fn write_depressions_vector_with_enclosing(
         base_crs.clone(),
         &depression_id.projection,
     );
-
-    if let Some(leaf_polys) = leaf_polys_for_enclosing {
-        let full_layer = build_enclosing_layer_inner(
+    let full_layer = if let Some(leaf_polys) = leaf_polys_for_enclosing {
+        Some(build_enclosing_layer_inner(
             depression_id,
             depressions,
             &dep_map,
             leaf_polys,
             base_crs,
-        )?;
+        )?)
+    } else {
+        None
+    };
+    Ok((layer, full_layer))
+}
+
+pub fn write_depressions_vector_with_enclosing(
+    depression_id: &Array2D<i32>,
+    depressions: &[NestedDepression],
+    out_path: impl AsRef<Path>,
+    include_enclosing: bool,
+) -> Result<()> {
+    let out_path = out_path.as_ref();
+    if include_enclosing {
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(
+            ext.as_deref(),
+            Some("geojson" | "json" | "shp" | "parquet" | "fgb")
+        ) {
+            return Err(Error::InvalidArgument(format!(
+                "two-layer export (include_enclosing = true) requires GeoPackage (.gpkg), got '{}'",
+                out_path.display()
+            )));
+        }
+    }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let out_str = out_path
+        .to_str()
+        .ok_or_else(|| Error::InvalidArgument(format!("non-UTF-8 path: {}", out_path.display())))?;
+
+    let (layer, full_layer) =
+        build_depression_layers(depression_id, depressions, include_enclosing)?;
+    if let Some(full_layer) = full_layer {
         terrio::write_vector(
             &[layer, full_layer],
             out_str,

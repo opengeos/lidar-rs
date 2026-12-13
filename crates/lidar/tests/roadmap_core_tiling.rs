@@ -796,6 +796,7 @@ fn tiled_out_of_core_stitches_seamless_rasters_and_gpkg_on_synthetic_and_sample_
         write_gpkg: true,
         breach: None,
         compress: true,
+        ..Default::default()
     };
     let res = delineate_depressions_tiled_with_outputs(&dem_path, &out_dir, &tiled_opts, &out_opts)
         .unwrap();
@@ -850,6 +851,7 @@ fn tiled_out_of_core_stitches_seamless_rasters_and_gpkg_on_synthetic_and_sample_
             write_gpkg: false,
             breach: Some(BreachOptions::for_mode(BreachMode::Complete, None, None)),
             compress: true,
+            ..Default::default()
         },
     )
     .unwrap();
