@@ -9,6 +9,8 @@ license = "GPL-3.0-only"
 rust-version = "1.90"
 repository = "https://github.com/opengeos/lidar-rs"
 
+[workspace]
+
 [lib]
 name = "_lidar_rs"
 crate-type = ["cdylib"]
