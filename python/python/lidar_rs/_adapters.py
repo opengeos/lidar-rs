@@ -375,7 +375,7 @@ def depressions_to_geodataframe(
             from . import _lidar_rs
 
             dep_id_i32 = np.ascontiguousarray(dep_id_arr, dtype=np.int32)
-            dep_dicts = [dict(dep) for dep in depressions]
+            dep_dicts: list[dict[str, Any]] = [dict(dep) for dep in depressions]
             wkb_map = _lidar_rs.depressions_to_wkb(
                 dep_id_i32,
                 dep_dicts,
@@ -384,10 +384,10 @@ def depressions_to_geodataframe(
                 resolved_crs,
                 True,
             )
-            for dep in dep_dicts:
-                raw_wkb = wkb_map.get(int(dep["id"]))
+            for dep_dict in dep_dicts:
+                raw_wkb = wkb_map.get(int(dep_dict["id"]))
                 geometries.append(from_wkb(raw_wkb) if raw_wkb is not None else Polygon())
-                records.append(dep)
+                records.append(dep_dict)
             return gpd.GeoDataFrame(records, geometry=geometries, crs=resolved_crs)
 
         children_map: dict[int, list[int]] = {

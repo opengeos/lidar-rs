@@ -4,7 +4,7 @@ Add `lidar` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lidar = "0.7"
+lidar = "0.8"
 ```
 
 ## Cargo Features
@@ -24,7 +24,7 @@ For minimal WASM or embedded builds without threads or point-cloud support:
 
 ```toml
 [dependencies]
-lidar = { version = "0.7", default-features = false, features = ["serde"] }
+lidar = { version = "0.8", default-features = false, features = ["serde"] }
 ```
 
 ## Module Map

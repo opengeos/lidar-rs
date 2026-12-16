@@ -52,7 +52,7 @@ Add `lidar` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lidar = "0.7"
+lidar = "0.8"
 ```
 
 ```rust,no_run
