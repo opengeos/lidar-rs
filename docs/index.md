@@ -136,6 +136,7 @@ Run it right now in your browser with zero installation via the live [WebAssembl
 
 If you use `lidar-rs` in published research, please cite:
 
+- **Wu, Q.**, Lane, C.R., Prenger, J., & Zhang, X. (2026). Open-source, high-performance nested depression delineation and fill-and-spill inundation simulation. *EarthArXiv*. <https://doi.org/10.31223/X5PN9K>
 - **Wu, Q.** (2026). lidar-rs: High-performance nested depression delineation and fill-and-spill inundation simulation. *Zenodo*. <https://doi.org/10.5281/zenodo.24411444>
 - **Wu, Q.** (2021). lidar: A Python package for delineating nested surface depressions from digital elevation data. *Journal of Open Source Software*, 6(59), 2965. <https://doi.org/10.21105/joss.02965>
 - **Wu, Q.**, Lane, C.R., Wang, L., Vanderhoof, M.K., Christensen, J.R., & Liu, H. (2019). Efficient Delineation of Nested Depression Hierarchy in Digital Elevation Models for Hydrological Analysis Using Level-Set Method. *Journal of the American Water Resources Association*, 55(2), 354–368. <https://doi.org/10.1111/1752-1688.12689>

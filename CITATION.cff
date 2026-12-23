@@ -14,6 +14,24 @@ authors:
     affiliation: "University of Tennessee, Knoxville"
 references:
   - type: article
+    title: "Open-source, high-performance nested depression delineation and fill-and-spill inundation simulation"
+    authors:
+      - family-names: Wu
+        given-names: Qiusheng
+        orcid: "https://orcid.org/0000-0001-5437-4073"
+      - family-names: Lane
+        given-names: Charles R.
+        orcid: "https://orcid.org/0000-0003-0066-8919"
+      - family-names: Prenger
+        given-names: Joseph
+        orcid: "https://orcid.org/0000-0003-0434-5009"
+      - family-names: Zhang
+        given-names: Xinming
+        orcid: "https://orcid.org/0009-0000-7251-0331"
+    journal: "EarthArXiv"
+    year: 2026
+    doi: "10.31223/X5PN9K"
+  - type: article
     title: "lidar: A Python package for delineating nested surface depressions from digital elevation data"
     authors:
       - family-names: Wu
